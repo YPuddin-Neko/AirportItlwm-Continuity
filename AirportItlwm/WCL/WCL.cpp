@@ -334,6 +334,8 @@ bool AirportItlwmSkywalkInterface::completeWCLScanFromCache(const AirportWCL::Sc
     const int32_t rssiDbm = associatedRun ? -(0 - IWM_MIN_DBM - ic->ic_bss->ni_rssi) : -100;
     const bool bulkTraffic = associatedRun &&
         state.traffic.sample(AirportWCL::sampleInfraTotalBytes(ic->ic_if, instance), nowUS);
+    const bool infraRealtimeActive = associatedRun &&
+        state.realtime.sample(AirportWCL::sampleInfraRealtimePackets(ic), nowUS);
 #endif
     if (directed) {
         bool throttleRepeatedMultiBatch = false;
@@ -390,7 +392,7 @@ bool AirportItlwmSkywalkInterface::completeWCLScanFromCache(const AirportWCL::Sc
         const uint64_t throttleRefUS = (scan.type == 2) ? wclLastLiveBgscanUS : activeGuardRefUS;
         if (AirportWCL::shouldThrottleAssociatedBgscan(
                 throttleRefUS, nowUS, rssiDbm, cooldownUS, -68,
-                false, splitContinuation))
+                false, splitContinuation, infraRealtimeActive))
             skipLiveScan = true;
     }
 #endif
@@ -476,7 +478,17 @@ IOReturn AirportItlwmSkywalkInterface::startWCLScan(const AirportWCL::ScanReques
     if (ic->ic_state == IEEE80211_S_RUN) {
         if (completeWCLScanFromCache(scan))
             return kIOReturnSuccess;
-        ieee80211_begin_cache_bgscan(&ic->ic_if);
+        {
+#ifdef KERNEL
+            uint64_t rtNowNS = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &rtNowNS);
+            const bool liveInfraRealtime = ic->ic_bss &&
+                AirportWCL::splitScanBurstFor(this).realtime.sample(
+                    AirportWCL::sampleInfraRealtimePackets(ic), rtNowNS / 1000ULL);
+            AirportWCL::ScopedLiveBgscanInfraRealtime rtScanGuard(liveInfraRealtime);
+#endif
+            ieee80211_begin_cache_bgscan(&ic->ic_if);
+        }
         if (!(ic->ic_flags & IEEE80211_F_BGSCAN)) {
             scanPending = false;
             ic->ic_wcl_scan_requested = false;
@@ -1108,9 +1120,14 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                     {
                         uint64_t nowNS = 0;
                         absolutetime_to_nanoseconds(mach_absolute_time(), &nowNS);
-                        AirportWCL::splitScanBurstFor(this).traffic.sample(
+                        const uint64_t nowUS = nowNS / 1000ULL;
+                        auto &burst = AirportWCL::splitScanBurstFor(this);
+                        burst.traffic.sample(
                             AirportWCL::sampleInfraTotalBytes(ic->ic_if, instance),
-                            nowNS / 1000ULL);
+                            nowUS);
+                        burst.realtime.sample(
+                            AirportWCL::sampleInfraRealtimePackets(ic),
+                            nowUS);
                     }
                     if (ic->ic_bss && instance && instance->bsdInterface) {
                         const uint64_t rateBps = ic->ic_bss->ni_txrate_kbps ?
@@ -1593,15 +1610,30 @@ IOReturn AirportItlwmSkywalkInterface::setSCAN_CONTROL(apple80211_scan_control_p
     }
 #endif
     ieee80211com *ic = fHalService ? fHalService->get80211Controller() : nullptr;
-    if (scanPending && ic && ic->ic_state == IEEE80211_S_RUN &&
-        instance && instance->awdlInterface &&
-        instance->awdlInterface->continuityMediaActive()) {
-        ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+    if (scanPending && ic && ic->ic_state == IEEE80211_S_RUN) {
+        bool suppressActiveScan = instance && instance->awdlInterface &&
+            instance->awdlInterface->continuityMediaActive();
 #ifdef KERNEL
-        if (fHalService->getDriverController())
-            fHalService->getDriverController()->clearScanningFlags();
+        if (!suppressActiveScan && portAuthorized && ic->ic_bss &&
+            !AirportWCL::hasDirectedSSID(wclScanRequest)) {
+            uint64_t nowNS = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &nowNS);
+            const int32_t rssiDbm = -(0 - IWM_MIN_DBM - ic->ic_bss->ni_rssi);
+            if (rssiDbm >= -68 &&
+                AirportWCL::splitScanBurstFor(this).realtime.sample(
+                    AirportWCL::sampleInfraRealtimePackets(ic), nowNS / 1000ULL)) {
+                suppressActiveScan = true;
+            }
+        }
 #endif
-        finishWCLScan(kIOReturnSuccess);
+        if (suppressActiveScan) {
+            ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+#ifdef KERNEL
+            if (fHalService->getDriverController())
+                fHalService->getDriverController()->clearScanningFlags();
+#endif
+            finishWCLScan(kIOReturnSuccess);
+        }
     }
     return kIOReturnSuccess;
 }

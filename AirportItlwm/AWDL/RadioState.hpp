@@ -27,6 +27,79 @@ struct RadioState {
     uint8_t realtimePeers[4][6];
     uint64_t idleEligibleSinceUS, lastIdleProbeUS;
     uint64_t idleUnbinds, idleRebinds;
+    bool infraRealtimeActive;
+    bool infraRealtimeSampled;
+    bool idleSingle5GSocial;
+    uint16_t infraChannel;
+    uint16_t idleProbeChannel;
+    uint64_t infraRealtimeWindowStartUS;
+    uint64_t infraRealtimeLastSampleUS;
+    uint64_t infraRealtimeLastPackets;
+    uint64_t infraRealtimeWindowPackets;
+    uint64_t infraRealtimeHoldUntilUS;
+    uint64_t idleProbeEndUS;
+    static constexpr uint64_t InfraRealtimeWindowUS = 1000000ULL;
+    static constexpr uint64_t InfraRealtimeHoldUS = 5000000ULL;
+    static constexpr uint64_t InfraRealtimePacketThreshold = 10ULL;
+    static constexpr uint64_t InfraRealtimeIdleGraceUS = 1500000ULL;
+    static constexpr uint64_t InfraRealtimeProbeIntervalUS = 450000ULL;
+    static constexpr uint64_t InfraRealtimeCh6FallbackUS = 700000ULL;
+    static constexpr uint64_t InfraRealtimeCh6Single5GUS = 350000ULL;
+    static constexpr uint64_t InfraRealtimeAnyFallbackUS = 850000ULL;
+    static constexpr uint64_t InfraRealtimeProbeWindowUS = 21000ULL;
+    static constexpr uint64_t InfraRealtimeProbeLeadUS = 3000ULL;
+    void clearInfraRealtime() {
+        infraRealtimeActive = false;
+        infraRealtimeSampled = false;
+        infraChannel = 0;
+        infraRealtimeWindowStartUS = 0;
+        infraRealtimeLastSampleUS = 0;
+        infraRealtimeLastPackets = 0;
+        infraRealtimeWindowPackets = 0;
+        infraRealtimeHoldUntilUS = 0;
+    }
+    bool updateInfraRealtime(uint64_t nowUS, uint64_t viVoPackets) {
+        if (!infraRealtimeSampled || nowUS < infraRealtimeWindowStartUS || nowUS < infraRealtimeLastSampleUS) {
+            infraRealtimeSampled = true;
+            infraRealtimeWindowStartUS = nowUS;
+            infraRealtimeLastSampleUS = nowUS;
+            infraRealtimeLastPackets = viVoPackets;
+            infraRealtimeWindowPackets = 0;
+            infraRealtimeHoldUntilUS = 0;
+            infraRealtimeActive = false;
+            return false;
+        }
+        const uint64_t delta = viVoPackets >= infraRealtimeLastPackets ?
+            (viVoPackets - infraRealtimeLastPackets) : 0ULL;
+        const uint64_t stepUS = nowUS - infraRealtimeLastSampleUS;
+        infraRealtimeLastSampleUS = nowUS;
+        infraRealtimeLastPackets = viVoPackets;
+        const uint64_t elapsedUS = nowUS - infraRealtimeWindowStartUS;
+        if (elapsedUS <= InfraRealtimeWindowUS) {
+            infraRealtimeWindowPackets += delta;
+            if (infraRealtimeWindowPackets >= InfraRealtimePacketThreshold)
+                infraRealtimeHoldUntilUS = nowUS + InfraRealtimeHoldUS;
+            if (elapsedUS == InfraRealtimeWindowUS) {
+                infraRealtimeWindowStartUS = nowUS;
+                infraRealtimeWindowPackets = 0;
+            }
+        } else if (elapsedUS <= InfraRealtimeWindowUS + 100000ULL) {
+            if (infraRealtimeWindowPackets + delta >= InfraRealtimePacketThreshold)
+                infraRealtimeHoldUntilUS = nowUS + InfraRealtimeHoldUS;
+            infraRealtimeWindowStartUS = nowUS;
+            infraRealtimeWindowPackets = 0;
+        } else {
+            const uint64_t secs = stepUS <= InfraRealtimeWindowUS ? 1ULL :
+                ((stepUS + InfraRealtimeWindowUS - 1ULL) / InfraRealtimeWindowUS);
+            const uint64_t scaledDelta = secs ? (delta / secs) : 0ULL;
+            if (scaledDelta >= InfraRealtimePacketThreshold)
+                infraRealtimeHoldUntilUS = nowUS + InfraRealtimeHoldUS;
+            infraRealtimeWindowStartUS = nowUS;
+            infraRealtimeWindowPackets = scaledDelta;
+        }
+        infraRealtimeActive = infraRealtimeHoldUntilUS && nowUS < infraRealtimeHoldUntilUS;
+        return infraRealtimeActive;
+    }
     void clearRealtimeState() {
         realtimeSessionMask = 0;
         for (unsigned s = 0; s < 4; ++s)
@@ -325,22 +398,59 @@ struct RadioState {
              nowUS - lastRXPayloadUS >= 5000000ULL));
         if (!idleCandidate) {
             idleEligibleSinceUS = 0;
+            idleProbeEndUS = 0;
+            idleProbeChannel = 0;
             return false;
         }
         if (!idleEligibleSinceUS)
             idleEligibleSinceUS = nowUS;
-        if (nowUS < idleEligibleSinceUS || nowUS - idleEligibleSinceUS < 3000000ULL)
+        const uint64_t graceUS = infraRealtimeActive ? InfraRealtimeIdleGraceUS : 3000000ULL;
+        const bool social5G = windowChannel == 149 || windowChannel == 44;
+        const bool social24G = windowChannel == 6;
+        const bool socialChannel = social5G || social24G;
+        if (nowUS < idleEligibleSinceUS || nowUS - idleEligibleSinceUS < graceUS) {
+            idleProbeEndUS = 0;
+            idleProbeChannel = 0;
+            if (infraRealtimeActive && windowChannel &&
+                (social5G || !lastIdleProbeUS || lastIdleProbeUS < idleEligibleSinceUS))
+                lastIdleProbeUS = nowUS;
             return false;
-        const bool socialChannel = windowChannel == 149 || windowChannel == 6 || windowChannel == 44;
-        const bool probeDue = socialChannel &&
-            (!lastIdleProbeUS || (nowUS >= lastIdleProbeUS &&
-             nowUS - lastIdleProbeUS >= 2000000ULL));
-        if (probeDue)
+        }
+        if (!infraRealtimeActive) {
+            idleProbeEndUS = 0;
+            idleProbeChannel = 0;
+            const bool probeDue = socialChannel &&
+                (!lastIdleProbeUS || (nowUS >= lastIdleProbeUS &&
+                 nowUS - lastIdleProbeUS >= 2000000ULL));
+            if (probeDue)
+                lastIdleProbeUS = nowUS;
+            const bool inProbeWindow = socialChannel && lastIdleProbeUS &&
+                nowUS >= lastIdleProbeUS && nowUS - lastIdleProbeUS < 70000ULL;
+            if (inProbeWindow)
+                return false;
+            policy.unbindIdle = true;
+            serviceChannel = 0;
+            return true;
+        }
+        if (idleProbeEndUS && windowChannel && windowChannel == idleProbeChannel &&
+            nowUS >= lastIdleProbeUS && nowUS < idleProbeEndUS)
+            return false;
+        idleProbeEndUS = 0;
+        idleProbeChannel = 0;
+        const uint64_t sinceProbeUS = (lastIdleProbeUS && nowUS >= lastIdleProbeUS) ?
+            (nowUS - lastIdleProbeUS) : InfraRealtimeAnyFallbackUS;
+        const uint64_t ch6IntervalUS = idleSingle5GSocial ?
+            InfraRealtimeCh6Single5GUS : InfraRealtimeCh6FallbackUS;
+        const bool probeDue =
+            (social5G && sinceProbeUS >= InfraRealtimeProbeIntervalUS) ||
+            (social24G && sinceProbeUS >= ch6IntervalUS) ||
+            (windowChannel && sinceProbeUS >= InfraRealtimeAnyFallbackUS);
+        if (probeDue) {
             lastIdleProbeUS = nowUS;
-        const bool inProbeWindow = socialChannel && lastIdleProbeUS &&
-            nowUS >= lastIdleProbeUS && nowUS - lastIdleProbeUS < 70000ULL;
-        if (inProbeWindow)
+            idleProbeEndUS = nowUS + InfraRealtimeProbeWindowUS;
+            idleProbeChannel = windowChannel;
             return false;
+        }
         policy.unbindIdle = true;
         serviceChannel = 0;
         return true;

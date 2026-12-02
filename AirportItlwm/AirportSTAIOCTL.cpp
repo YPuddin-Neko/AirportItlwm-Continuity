@@ -8,6 +8,12 @@
 
 #include "AirportItlwm.hpp"
 #include <sys/_netstat.h>
+#if defined(IO80211FAMILY_V2) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_15_2
+#include "WCL/WCL.hpp"
+#ifdef KERNEL
+#include <kern/clock.h>
+#endif
+#endif
 
 extern IOCommandGate *_fCommandGate;
 
@@ -1366,16 +1372,41 @@ setSCAN_REQ(OSObject *object,
         return kIOReturnSuccess;
     }
 #if defined(IO80211FAMILY_V2) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_15_2
-    if (ic->ic_state == IEEE80211_S_RUN && awdlInterface &&
-        awdlInterface->continuityMediaActive()) {
-        if (scanSource) {
-            scanSource->setTimeoutMS(10);
-            scanSource->enable();
+    bool infraRealtimeActive = false;
+    if (ic->ic_state == IEEE80211_S_RUN) {
+        if (awdlInterface && awdlInterface->continuityMediaActive()) {
+            if (scanSource) {
+                scanSource->setTimeoutMS(10);
+                scanSource->enable();
+            }
+            return kIOReturnSuccess;
         }
-        return kIOReturnSuccess;
-    }
+#ifdef KERNEL
+        if (ic->ic_bss) {
+            uint64_t nowNS = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &nowNS);
+            const void *owner = fNetIf ? static_cast<const void *>(fNetIf) : static_cast<const void *>(this);
+            infraRealtimeActive = AirportWCL::splitScanBurstFor(owner).realtime.sample(
+                AirportWCL::sampleInfraRealtimePackets(ic), nowNS / 1000ULL);
+            const bool directed = sd && !AirportWCL::isHiddenSSID(sd->ssid, sd->ssid_len);
+            const int32_t rssiDbm = -(0 - IWM_MIN_DBM - ic->ic_bss->ni_rssi);
+            if (!directed && rssiDbm >= -68 && infraRealtimeActive) {
+                if (scanSource) {
+                    scanSource->setTimeoutMS(10);
+                    scanSource->enable();
+                }
+                return kIOReturnSuccess;
+            }
+        }
 #endif
+    }
+    {
+        AirportWCL::ScopedLiveBgscanInfraRealtime rtScanGuard(infraRealtimeActive);
+        ieee80211_begin_cache_bgscan(&ic->ic_ac.ac_if);
+    }
+#else
     ieee80211_begin_cache_bgscan(&ic->ic_ac.ac_if);
+#endif
     if (scanSource) {
         scanSource->setTimeoutMS(100);
         scanSource->enable();
@@ -1412,16 +1443,50 @@ setSCAN_REQ_MULTIPLE(OSObject *object, struct apple80211_scan_multiple_data *sd)
     if (ic->ic_state <= IEEE80211_S_INIT)
         return 22;
 #if defined(IO80211FAMILY_V2) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_15_2
-    if (ic->ic_state == IEEE80211_S_RUN && awdlInterface &&
-        awdlInterface->continuityMediaActive()) {
-        if (scanSource) {
-            scanSource->setTimeoutMS(10);
-            scanSource->enable();
+    bool infraRealtimeActive = false;
+    if (ic->ic_state == IEEE80211_S_RUN) {
+        if (awdlInterface && awdlInterface->continuityMediaActive()) {
+            if (scanSource) {
+                scanSource->setTimeoutMS(10);
+                scanSource->enable();
+            }
+            return kIOReturnSuccess;
         }
-        return kIOReturnSuccess;
-    }
+#ifdef KERNEL
+        if (ic->ic_bss) {
+            uint64_t nowNS = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &nowNS);
+            const void *owner = fNetIf ? static_cast<const void *>(fNetIf) : static_cast<const void *>(this);
+            infraRealtimeActive = AirportWCL::splitScanBurstFor(owner).realtime.sample(
+                AirportWCL::sampleInfraRealtimePackets(ic), nowNS / 1000ULL);
+            bool directed = false;
+            if (sd) {
+                const uint32_t count = sd->ssid_count <= 10 ? sd->ssid_count : 10;
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (!AirportWCL::isHiddenSSID(sd->ssids[i].ssid_bytes, sd->ssids[i].ssid_len)) {
+                        directed = true;
+                        break;
+                    }
+                }
+            }
+            const int32_t rssiDbm = -(0 - IWM_MIN_DBM - ic->ic_bss->ni_rssi);
+            if (!directed && rssiDbm >= -68 && infraRealtimeActive) {
+                if (scanSource) {
+                    scanSource->setTimeoutMS(10);
+                    scanSource->enable();
+                }
+                return kIOReturnSuccess;
+            }
+        }
 #endif
+    }
+    {
+        AirportWCL::ScopedLiveBgscanInfraRealtime rtScanGuard(infraRealtimeActive);
+        ieee80211_begin_cache_bgscan(&ic->ic_ac.ac_if);
+    }
+#else
     ieee80211_begin_cache_bgscan(&ic->ic_ac.ac_if);
+#endif
     if (scanSource) {
         scanSource->setTimeoutMS(100);
         scanSource->enable();

@@ -4306,8 +4306,9 @@ iwx_reorder_timer_expired(void *arg)
     getmicrouptime(&now);
     const bool llw = rxba->sta_id != IWX_STATION_ID && rxba->tid == 7;
     const uint64_t llwTimeoutUS = 8000ULL;
+    const uint64_t infraTimeoutUS = rxba->tid >= 4 ? 25000ULL : RX_REORDER_BUF_TIMEOUT_MQ_USEC;
     const uint64_t reorderTimeoutUS = rxba->sta_id != IWX_STATION_ID ?
-        (llw ? llwTimeoutUS : 40000ULL) : RX_REORDER_BUF_TIMEOUT_MQ_USEC;
+        (llw ? llwTimeoutUS : 40000ULL) : infraTimeoutUS;
     USEC_TO_TIMEVAL(reorderTimeoutUS, &timeout);
     bool haveUnexpiredGap = false;
     
@@ -5785,8 +5786,9 @@ iwx_release_frames(struct iwx_softc *sc, struct ieee80211_node *ni,
             !entries[index].awdl_complete) {
             struct timeval now, timeout, expiry;
             const bool llw = rxba->sta_id != IWX_STATION_ID && rxba->tid == 7;
+            const uint64_t infraTimeoutUS = rxba->tid >= 4 ? 25000ULL : RX_REORDER_BUF_TIMEOUT_MQ_USEC;
             const uint64_t reorderTimeoutUS = rxba->sta_id != IWX_STATION_ID ?
-                (llw ? 8000ULL : 40000ULL) : RX_REORDER_BUF_TIMEOUT_MQ_USEC;
+                (llw ? 8000ULL : 40000ULL) : infraTimeoutUS;
             getmicrouptime(&now);
             USEC_TO_TIMEVAL(reorderTimeoutUS, &timeout);
             timeradd(&entries[index].reorder_time, &timeout, &expiry);
@@ -5871,11 +5873,12 @@ set_timer:
     if (reorder_buf->num_stored && !reorder_buf->removed) {
         const bool llw = rxba->sta_id != IWX_STATION_ID && rxba->tid == 7;
         const uint64_t llwTimeoutUS = 8000ULL;
+        const uint64_t infraTimeoutUS = rxba->tid >= 4 ? 25000ULL : RX_REORDER_BUF_TIMEOUT_MQ_USEC;
         // Further packets behind the same gap should keep its first deadline.
         if (!timeout_pending(&reorder_buf->reorder_timer)) {
             timeout_add_usec(&reorder_buf->reorder_timer,
                 rxba->sta_id != IWX_STATION_ID ?
-                    (llw ? llwTimeoutUS : 40000ULL) : RX_REORDER_BUF_TIMEOUT_MQ_USEC);
+                    (llw ? llwTimeoutUS : 40000ULL) : infraTimeoutUS);
         }
     } else
         timeout_del(&reorder_buf->reorder_timer);
@@ -6214,8 +6217,9 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         // addressed to our AWDL radio; all other <24-byte frames stay rejected
         // before reaching net80211's 24-byte header assumptions.
         const uint8_t *raw = (const uint8_t *)pktdata + desc_size;
+        const uint8_t rawFc0 = len >= sizeof(struct ieee80211_frame_cts) ? raw[0] : 0;
         if (awdlRadio.mac && ic->ic_opmode == IEEE80211_M_STA &&
-            len >= 20 && (raw[0] & 0xfcU) == 0x84U) {
+            len >= 20 && (rawFc0 & 0xfcU) == 0x84U) {
             mbuf_setdata(m, (void *)raw, len);
             mbuf_pkthdr_setlen(m, len);
             mbuf_setlen(m, len);
@@ -6232,12 +6236,12 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
             }
         }
         if (awdlRadio.mac && ic->ic_opmode == IEEE80211_M_STA &&
-            len >= sizeof(struct ieee80211_frame_cts)) {
-            const uint8_t fc0 = raw[0] & 0xfcU;
-            if (fc0 == 0xd4U || fc0 == 0xc4U || fc0 == 0xb4U) {
-                mbuf_freem(m);
-                return;
-            }
+            len >= sizeof(struct ieee80211_frame_cts) &&
+            (rawFc0 & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_CTL) {
+            if ((rawFc0 & 0xfcU) == 0x84U)
+                ic->ic_stats.is_rx_tooshort++;
+            mbuf_freem(m);
+            return;
         }
 #endif
         ic->ic_stats.is_rx_tooshort++;
@@ -6326,6 +6330,15 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         if (!awdlRadio.llwRealtime && !awdlRadio.heavyReceiveActive(dropNowUS) &&
             !awdlRadio.heavyTransmitActive(dropNowUS))
             publishAWDLReceive();
+        mbuf_freem(m);
+        return;
+    }
+    if (awdlRadio.mac && ic->ic_opmode == IEEE80211_M_STA &&
+        mbuf_len(m) >= sizeof(struct ieee80211_frame) &&
+        (frame[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT &&
+        (frame[1] & 0x40U) && /* IEEE80211_FC1_PROTECTED */
+        (!ic->ic_bss || !AirportAWDL::sameAddress(frame + 16, ic->ic_bss->ni_bssid))) {
+        ++ic->ic_stats.is_rx_wrongbss;
         mbuf_freem(m);
         return;
     }

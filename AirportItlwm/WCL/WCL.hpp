@@ -295,11 +295,34 @@ struct ScanTiming {
     uint32_t suspendTU;
 };
 
+inline bool &liveBgscanInfraRealtimeFlag() {
+    static bool active;
+    return active;
+}
+
+inline void setLiveBgscanInfraRealtime(bool active) {
+    liveBgscanInfraRealtimeFlag() = active;
+}
+
+struct ScopedLiveBgscanInfraRealtime {
+    bool previous;
+    explicit ScopedLiveBgscanInfraRealtime(bool active)
+        : previous(liveBgscanInfraRealtimeFlag()) {
+        liveBgscanInfraRealtimeFlag() = active;
+    }
+    ~ScopedLiveBgscanInfraRealtime() {
+        liveBgscanInfraRealtimeFlag() = previous;
+    }
+};
+
 inline ScanTiming scanTiming(uint32_t awayMilliseconds, bool associated,
-                             bool supportsFragmentation)
+                             bool supportsFragmentation,
+                             bool infraRealtimeActive = false)
 {
     if (!associated)
         return {0, false, 0};
+    if ((infraRealtimeActive || liveBgscanInfraRealtimeFlag()) && supportsFragmentation)
+        return {28, true, 120};
     uint64_t requested = uint64_t(awayMilliseconds) * 1000 / 1024;
     // A normal 110 ms request must fit a full 110 TU passive dwell.
     // Reserve fragmentation for explicit low-latency scans.
@@ -842,12 +865,101 @@ struct InfraTrafficTracker {
     }
 };
 
+template <typename Ic>
+inline auto sampleInfraRealtimePacketsImpl(const Ic *ic, int)
+    -> decltype(uint64_t(ic->ic_wcl_tx_packets[2]) + uint64_t(ic->ic_wcl_tx_packets[3]) +
+                uint64_t(ic->ic_wcl_rx_packets[2]) + uint64_t(ic->ic_wcl_rx_packets[3])) {
+    if (!ic)
+        return 0;
+    return uint64_t(ic->ic_wcl_tx_packets[2]) + uint64_t(ic->ic_wcl_tx_packets[3]) +
+           uint64_t(ic->ic_wcl_rx_packets[2]) + uint64_t(ic->ic_wcl_rx_packets[3]);
+}
+template <typename Ic>
+inline uint64_t sampleInfraRealtimePacketsImpl(const Ic *, long) {
+    return 0;
+}
+template <typename Ic>
+inline uint64_t sampleInfraRealtimePackets(const Ic *ic) {
+    return sampleInfraRealtimePacketsImpl(ic, 0);
+}
+
+struct InfraRealtimeTracker {
+    uint64_t windowStartPackets;
+    uint64_t windowStartUS;
+    uint64_t lastPackets;
+    uint64_t lastSampleUS;
+    uint64_t activeUntilUS;
+    bool initialized;
+
+    void reset() {
+        windowStartPackets = 0;
+        windowStartUS = 0;
+        lastPackets = 0;
+        lastSampleUS = 0;
+        activeUntilUS = 0;
+        initialized = false;
+    }
+
+    bool isActive(uint64_t nowUS) const {
+        return initialized && nowUS < activeUntilUS;
+    }
+
+    bool sample(uint64_t viVoPackets, uint64_t nowUS,
+                uint64_t windowUS = 1000000ULL,
+                uint64_t minPacketsPerWindow = 10ULL,
+                uint64_t holdWindowUS = 5000000ULL) {
+        if (!initialized || nowUS < lastSampleUS || viVoPackets < lastPackets) {
+            windowStartPackets = viVoPackets;
+            windowStartUS = nowUS;
+            lastPackets = viVoPackets;
+            lastSampleUS = nowUS;
+            initialized = true;
+            return nowUS < activeUntilUS;
+        }
+        const uint64_t deltaSinceStart = viVoPackets - windowStartPackets;
+        const uint64_t dtWindowUS = nowUS - windowStartUS;
+        const uint64_t deltaStep = viVoPackets - lastPackets;
+        const uint64_t dtStepUS = nowUS - lastSampleUS;
+
+        bool triggered = false;
+        if (dtWindowUS <= windowUS) {
+            if (deltaSinceStart >= minPacketsPerWindow)
+                triggered = true;
+        } else {
+            const bool rateMet =
+                dtWindowUS <= 10000000ULL &&
+                deltaSinceStart >= minPacketsPerWindow &&
+                (deltaSinceStart >= 0xffffffffULL ||
+                 (deltaSinceStart * windowUS) >= (minPacketsPerWindow * dtWindowUS));
+            if (rateMet) {
+                triggered = true;
+            } else if (dtStepUS > 0 && dtStepUS <= windowUS &&
+                       deltaStep >= minPacketsPerWindow) {
+                triggered = true;
+            }
+            windowStartPackets = viVoPackets;
+            windowStartUS = nowUS;
+        }
+        if (triggered) {
+            activeUntilUS = nowUS + holdWindowUS;
+            if (dtWindowUS >= windowUS || deltaSinceStart >= minPacketsPerWindow) {
+                windowStartPackets = viVoPackets;
+                windowStartUS = nowUS;
+            }
+        }
+        lastPackets = viVoPackets;
+        lastSampleUS = nowUS;
+        return nowUS < activeUntilUS;
+    }
+};
+
 struct SplitScanBurst {
     uint64_t startUS;
     uint64_t lastStepUS;
     uint64_t multiSsidDigest;
     uint64_t lastMultiSsidScanUS;
     InfraTrafficTracker traffic;
+    InfraRealtimeTracker realtime;
     bool liveStepInFlight;
     bool abortedScanInScanState;
     uint8_t coveredChannels[32];
@@ -858,6 +970,7 @@ struct SplitScanBurst {
         multiSsidDigest = 0;
         lastMultiSsidScanUS = 0;
         traffic.reset();
+        realtime.reset();
         liveStepInFlight = false;
         abortedScanInScanState = false;
         memset(coveredChannels, 0, sizeof(coveredChannels));
@@ -1046,12 +1159,17 @@ inline bool shouldThrottleAssociatedBgscan(uint64_t lastLiveScanUS,
                                            uint64_t cooldownUS = 45000000ULL,
                                            int32_t strongRssiFloorDbm = -68,
                                            bool directedSSID = false,
-                                           bool splitContinuation = false) {
-    if (directedSSID || splitContinuation)
-        return false;
-    if (!lastLiveScanUS || nowUS < lastLiveScanUS)
+                                           bool splitContinuation = false,
+                                           bool infraRealtimeActive = false) {
+    if (directedSSID)
         return false;
     if (rssiDbm < strongRssiFloorDbm)
+        return false;
+    if (infraRealtimeActive)
+        return true;
+    if (splitContinuation)
+        return false;
+    if (!lastLiveScanUS || nowUS < lastLiveScanUS)
         return false;
     return (nowUS - lastLiveScanUS) < cooldownUS;
 }

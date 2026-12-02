@@ -663,6 +663,15 @@ IOReturn AirportItlwm::selectMedium(const IONetworkMedium *medium) {
     return kIOReturnSuccess;
 }
 
+void AirportItlwm::
+mirrorLinkStatusProperty(UInt32 status)
+{
+    if (bsdInterface)
+        bsdInterface->setProperty(kIOLinkStatus, static_cast<unsigned long long>(status), 32);
+    if (fNetIf)
+        fNetIf->setProperty(kIOLinkStatus, static_cast<unsigned long long>(status), 32);
+}
+
 bool AirportItlwm::
 setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed, OSData * data)
 {
@@ -675,6 +684,7 @@ setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed,
     if (status == currentStatus) {
         if ((status & kIONetworkLinkActive) && speed) {
             super::setLinkStatus(status, activeMedium ? activeMedium : getCurrentMedium(), speed, data);
+            mirrorLinkStatusProperty(status);
             if (bsdInterface && bsdInterface->getIfnet()) {
                 ifnet_set_baudrate(bsdInterface->getIfnet(), speed);
 #if defined(KERNEL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_15_2
@@ -689,6 +699,7 @@ setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed,
         return true;
     }
     bool ret = super::setLinkStatus(status, activeMedium, speed, data);
+    mirrorLinkStatusProperty(status);
     if ((status & kIONetworkLinkActive) && speed && bsdInterface && bsdInterface->getIfnet()) {
         ifnet_set_baudrate(bsdInterface->getIfnet(), speed);
 #if defined(KERNEL) && defined(AIRPORT_WCL) && __IO80211_TARGET == __MAC_15_2
