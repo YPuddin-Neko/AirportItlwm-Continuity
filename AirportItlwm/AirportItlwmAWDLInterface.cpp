@@ -3550,6 +3550,7 @@ void AirportItlwmAWDLInterface::tick()
                 infraChan = assocIC->ic_bss && assocIC->ic_bss->ni_chan ?
                     uint16_t(ieee80211_chan2ieee(assocIC, assocIC->ic_bss->ni_chan)) : 0;
                 radio->awdlRadio.infraChannel = infraChan;
+                radio->awdlRadio.infraAssociated = true;
                 const uint64_t viVoPackets =
                     assocIC->ic_wcl_tx_packets[2] + assocIC->ic_wcl_tx_packets[3] +
                     assocIC->ic_wcl_rx_packets[2] + assocIC->ic_wcl_rx_packets[3];
@@ -3559,7 +3560,9 @@ void AirportItlwmAWDLInterface::tick()
                 radio->awdlRadio.clearInfraRealtime();
             }
 #else
-            if (!infraAssociated) {
+            if (infraAssociated) {
+                radio->awdlRadio.infraAssociated = true;
+            } else {
                 infraChan = 0;
                 radio->awdlRadio.clearInfraRealtime();
             }
@@ -3571,15 +3574,13 @@ void AirportItlwmAWDLInterface::tick()
                 social5GSlots += (ch == 149 || ch == 44);
             }
             radio->awdlRadio.idleSingle5GSocial = social5GSlots < 2;
-            const bool infraRealtimeIdle = infraAssociated && radio->awdlRadio.infraRealtimeActive;
-            const bool idleSchedule = infraRealtimeIdle ? (idleOrInfraSlots >= 8) : (zeroSlots >= 8);
-            const bool baseIdleCandidate = (!infraAssociated || infraRealtimeIdle) &&
-                rxBAIdle && idleSchedule && !hasActivePeer &&
+            const bool idleSchedule = infraAssociated ? (idleOrInfraSlots >= 8) : (zeroSlots >= 8);
+            const bool baseIdleCandidate = rxBAIdle && idleSchedule && !hasActivePeer &&
                 !hasUnicastOrBA && !pendingCount && !inFlightCount && !immediateBroadcast.size &&
                 !(llwActive && llwParamsEnabled);
             AirportAWDL::evaluateIdleUnbindOn(
                 radio->awdlRadio, now, window.channel, baseIdleCandidate, policy, serviceChannel);
-            if (infraRealtimeIdle && !policy.unbindIdle && radio->awdlRadio.idleProbeEndUS > now) {
+            if (infraAssociated && !policy.unbindIdle && radio->awdlRadio.idleProbeEndUS > now) {
                 const uint64_t probeLogicalEndUS =
                     radio->awdlRadio.idleProbeEndUS + RadioState::InfraRealtimeProbeLeadUS;
                 if (probeLogicalEndUS < serviceEndUS)
@@ -4388,7 +4389,8 @@ void AirportItlwmAWDLInterface::tick()
             const uint64_t openGuardUS = llwRealtimeActive ? (!station3Queued ? 500ULL : 1500ULL) : 3000ULL;
             if (state.dwell.running) {
                 uint64_t deadline = state.dwell.windowEndUS;
-                const bool idleProbeActive = state.infraRealtimeActive && state.idleProbeEndUS > at;
+                const bool idleProbeActive = (state.infraAssociated || state.infraRealtimeActive) &&
+                    state.idleProbeEndUS > at;
                 if (idleProbeActive)
                     deadline = MIN(deadline, state.idleProbeEndUS);
                 if (nativeWindowOpen && !nativeWindowClosing)

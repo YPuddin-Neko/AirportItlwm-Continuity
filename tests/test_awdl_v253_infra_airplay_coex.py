@@ -91,7 +91,7 @@ int main() {
         }
         i.sequenceConfigured = true;
 
-        // First verify infraRealtimeActive == false keeps Preview 112 behavior (0 unbinds, parks 0-slots):
+        // First verify infraRealtimeActive == false stays bound and parks 0-slots during its 3.0s grace:
         unsigned preUnbinds = 0, preParkInfra = 0;
         i.device.onService = [&]() {
             if (i.device.lastPolicy.unbindIdle) ++preUnbinds;
@@ -99,11 +99,11 @@ int main() {
         };
         i.tick();
         assert(i.running);
-        for (unsigned step = 0; step < 48; ++step) {
+        for (unsigned step = 0; step < 32; ++step) {
             clockUS = i.sync.epochUS + uint64_t(step) * 65536ULL + 4000ULL;
             i.tick();
         }
-        assert(preUnbinds == 0 && preParkInfra == 21); // 3 cycles * 7 zero-slots
+        assert(preUnbinds == 0 && preParkInfra == 14); // 2 cycles * 7 zero-slots within 3.0s grace
 
         // Now enable sustained AC_VI/AC_VO AirPlay/PTP traffic (~32 pkt/s):
         uint64_t viVoPkts = 0;

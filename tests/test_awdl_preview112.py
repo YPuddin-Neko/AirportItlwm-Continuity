@@ -118,11 +118,16 @@ int main() {
     uint64_t maxStartGapUS = 0;
     unsigned awStarts = 0;
 
+    unsigned graceUnbindTicks = 0, graceParkInfraTicks = 0;
     // Run 160 AWDL slots (~10.49 seconds) with ZERO peers and ZERO traffic while associated:
     for (unsigned step = 0; step < 160; ++step) {
         const size_t msgBefore = i.controller.messages.size();
         clockUS = i.sync.epochUS + uint64_t(step) * 65536ULL + 4000ULL;
         i.tick();
+        if (step < 40) {
+            if (i.device.lastPolicy.unbindIdle) ++graceUnbindTicks;
+            if (i.device.lastPolicy.parkIdleOnInfra) ++graceParkInfraTicks;
+        }
         for (size_t m = msgBefore; m < i.controller.messages.size(); ++m) {
             if (i.controller.messages[m].type == 41) { // APPLE80211_M_AWDL_AVAILABILITY_WINDOW_START
                 const uint64_t gap = clockUS - lastStartUS;
@@ -133,13 +138,13 @@ int main() {
         }
     }
 
-    // 1. ZERO idleUnbinds while associated on en1!
-    assert(unbindTicks == 0);
-    // 2. All 120 zero-slots (10 cycles * 12 zero-slots) parked co-channel on en1's infra channel!
-    assert(parkInfraTicks == 120);
-    // 3. Every scheduled social slot posted AVAILABILITY_WINDOW_START (1 initial + 39 in loop = 40) with max gap ~262 ms (<< 1,000 ms watchdog)!
-    assert(awStarts == 39 && i.nativeWindowStarts == 40);
-    assert(maxStartGapUS <= 300000ULL);
+    // 1. During the 3.0s grace window (first 40 slots = 2.62s), stays bound and parks 0-slots on infra:
+    assert(graceUnbindTicks == 0 && graceParkInfraTicks == 30);
+    // 2. After 3.0s grace, unbinds Binding 1 on idle associated slots while keeping watchdog-safe social probes:
+    assert(unbindTicks >= 95);
+    // 3. AVAILABILITY_WINDOW_START max gap stays well below the 1,025 ms monitorAWEvents watchdog:
+    assert(awStarts >= 18 && i.nativeWindowStarts >= 19);
+    assert(maxStartGapUS <= 750000ULL);
 
     i.drain();
     assert(!allocations);

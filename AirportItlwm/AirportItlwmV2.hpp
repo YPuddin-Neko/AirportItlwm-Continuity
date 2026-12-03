@@ -139,6 +139,10 @@ public:
                                UInt64                  speed        = 0,
                                OSData *                data         = 0) override;
     void mirrorLinkStatusProperty(UInt32 status);
+#ifdef AIRPORT_WCL
+    void flushDeferredLinkStatus();
+    void clearDeferredLinkStatus();
+#endif
     static IOReturn setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
     
     static IOReturn tsleepHandler(OSObject* owner, void* arg0 = 0, void* arg1 = 0, void* arg2 = 0, void* arg3 = 0);
@@ -307,6 +311,9 @@ public:
     CCPipe *driverSnapshotsPipe;
     
 #ifdef AIRPORT_WCL
+    bool wclLinkStatusDeferred = false;
+    UInt32 wclDeferredLinkStatus = 0;
+    UInt64 wclDeferredLinkSpeed = 0;
     bool driverLogPipeStarted = false;
     bool driverDataPathPipeStarted = false;
     bool driverSnapshotsPipeStarted = false;

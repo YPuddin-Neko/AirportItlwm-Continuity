@@ -528,13 +528,45 @@ inline bool scanChannelSelected(const uint8_t *channels, bool restricted, unsign
 }
 
 inline unsigned joinChannelHint(uint16_t spec) {
-    // These are the 20 MHz encodings emitted in our native scan results.
-    // Unknown or wider encodings use the full scan instead of guessing a primary.
-    unsigned channel = spec & 0xff;
-    if ((spec & 0xff00) == 0x1000 && channel >= 1 && channel <= 14)
-        return channel;
-    if ((spec & 0xff00) == 0xd000 && channel > 14 && channel <= 196)
-        return channel;
+    // Decode 20/40/80/160 MHz Broadcom/Apple chanspec_t encodings to their
+    // exact primary 20 MHz control channel; reject 6 GHz and malformed specs.
+    const unsigned band = spec & 0xc000U;
+    const unsigned bw = spec & 0x3800U;
+    const unsigned sb = (spec >> 8) & 0x7U;
+    const int center = int(spec & 0xffU);
+    const bool is2G = (band == 0x0000U);
+    const bool is5G = (band == 0xc000U);
+    if (!is2G && !is5G)
+        return 0;
+    int primary = 0;
+    if (bw == 0x1000U) {
+        if (sb != 0)
+            return 0;
+        primary = center;
+    } else if (bw == 0x1800U) {
+        if (sb > 1)
+            return 0;
+        primary = center + (sb == 0 ? -2 : 2);
+    } else if (bw == 0x2000U) {
+        if (!is5G || sb > 3)
+            return 0;
+        if (center != 42 && center != 58 && center != 106 &&
+            center != 122 && center != 138 && center != 155 && center != 171)
+            return 0;
+        primary = center - 6 + int(sb) * 4;
+    } else if (bw == 0x2800U) {
+        if (!is5G || sb > 7)
+            return 0;
+        if (center != 50 && center != 114 && center != 163)
+            return 0;
+        primary = center - 14 + int(sb) * 4;
+    } else {
+        return 0;
+    }
+    if (is2G && primary >= 1 && primary <= 14)
+        return unsigned(primary);
+    if (is5G && primary > 14 && primary <= 196)
+        return unsigned(primary);
     return 0;
 }
 
@@ -1094,6 +1126,7 @@ struct SplitScanSlot {
     const void *owner;
     SplitScanBurst burst;
     CountryDeduplicator country;
+    bool joinAwaitingLink;
 };
 
 inline SplitScanSlot *splitScanSlots() {
@@ -1112,12 +1145,14 @@ inline SplitScanSlot &splitScanSlotFor(const void *owner) {
             slots[i].owner = owner;
             slots[i].burst.reset();
             slots[i].country.reset();
+            slots[i].joinAwaitingLink = false;
             return slots[i];
         }
     }
     slots[0].owner = owner;
     slots[0].burst.reset();
     slots[0].country.reset();
+    slots[0].joinAwaitingLink = false;
     return slots[0];
 }
 
@@ -1127,6 +1162,50 @@ inline SplitScanBurst &splitScanBurstFor(const void *owner) {
 
 inline CountryDeduplicator &countryDeduplicatorFor(const void *owner) {
     return splitScanSlotFor(owner).country;
+}
+
+inline void setJoinAwaitingLink(const void *owner, bool awaiting) {
+    if (owner)
+        splitScanSlotFor(owner).joinAwaitingLink = awaiting;
+}
+
+inline bool isJoinAwaitingLink(const void *owner) {
+    if (!owner)
+        return false;
+    SplitScanSlot *slots = splitScanSlots();
+    for (unsigned i = 0; i < 4; ++i) {
+        if (slots[i].owner == owner)
+            return slots[i].joinAwaitingLink;
+    }
+    return false;
+}
+
+template <typename Inst>
+inline auto flushDeferredLinkStatusImpl(Inst *inst, int)
+    -> decltype(inst->flushDeferredLinkStatus(), void()) {
+    if (inst)
+        inst->flushDeferredLinkStatus();
+}
+template <typename Inst>
+inline void flushDeferredLinkStatusImpl(Inst *, long) {}
+
+template <typename Inst>
+inline void flushDeferredLinkStatus(Inst *inst) {
+    flushDeferredLinkStatusImpl(inst, 0);
+}
+
+template <typename Inst>
+inline auto clearDeferredLinkStatusImpl(Inst *inst, int)
+    -> decltype(inst->clearDeferredLinkStatus(), void()) {
+    if (inst)
+        inst->clearDeferredLinkStatus();
+}
+template <typename Inst>
+inline void clearDeferredLinkStatusImpl(Inst *, long) {}
+
+template <typename Inst>
+inline void clearDeferredLinkStatus(Inst *inst) {
+    clearDeferredLinkStatusImpl(inst, 0);
 }
 
 inline void noteAbortedScanInScanState(const void *owner) {
@@ -1145,6 +1224,7 @@ inline void resetSplitScanBurst(const void *owner, bool releaseSlot = false) {
     for (unsigned i = 0; i < 4; ++i) {
         if (slots[i].owner == owner) {
             slots[i].burst.reset();
+            slots[i].joinAwaitingLink = false;
             if (releaseSlot) {
                 slots[i].country.reset();
                 slots[i].owner = nullptr;

@@ -53,7 +53,11 @@ int main() {
     assert(!matchesScan(s, bssid, ssid, 3, 36));
     assert(joinChannelHint(0x1001) == 1 && joinChannelHint(0x100e) == 14);
     assert(joinChannelHint(0xd024) == 36 && joinChannelHint(0xd095) == 149);
-    for (auto spec : {0U, 0xd001U, 0x1024U, 0xd0ffU, 0xe02aU, 0x5001U})
+    assert(joinChannelHint(0x1803) == 1 && joinChannelHint(0x1903) == 5);
+    assert(joinChannelHint(0xd826) == 36 && joinChannelHint(0xd926) == 40);
+    assert(joinChannelHint(0xe02a) == 36 && joinChannelHint(0xe32a) == 48 && joinChannelHint(0xe19b) == 153);
+    assert(joinChannelHint(0xe832) == 36 && joinChannelHint(0xeb32) == 48 && joinChannelHint(0xef72) == 128);
+    for (auto spec : {0U, 0xd001U, 0x1024U, 0xd0ffU, 0xe42aU, 0xe024U, 0x5001U})
         assert(joinChannelHint(spec) == 0);
     assert(scanChannelSelected(s.channels, false, 36, 36));
     assert(!scanChannelSelected(s.channels, false, 40, 36));

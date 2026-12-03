@@ -180,6 +180,8 @@ detach(IOPCIDevice *device)
             auto pci = static_cast<IOPCIDevice *>(arg1);
             that->dmaDetaching = true;
             that->dmaEpoch++;
+            that->preservedRegulatoryMCC = 0;
+            that->preservedRegulatorySource = 0;
             that->regulatory.reset();
             memset(that->com.sc_ic.ic_beacon_hint, 0, sizeof(that->com.sc_ic.ic_beacon_hint));
             that->com.sc_ic.ic_beacon_hint_mcc = 0;
@@ -340,31 +342,37 @@ abortScanning()
 IOReturn ItlIwx::
 setMulticastList(IOEthernetAddress *addr, int count)
 {
+    IOWorkLoop *wl = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (wl != NULL && gate != NULL && !wl->inGate()) {
+        struct Request { IOEthernetAddress *addr; int count; } request = { addr, count };
+        return gate->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                auto *req = static_cast<Request *>(arg1);
+                return static_cast<ItlIwx *>(arg0)->setMulticastList(req->addr, req->count);
+            }, this, &request);
+    }
+
     struct ieee80211com *ic = &com.sc_ic;
     struct iwx_mcast_filter_cmd *cmd;
     int len;
-    uint8_t addr_count;
     int err;
-    
-    if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
-        return kIOReturnError;
-    addr_count = count;
-    if (count > IWX_MAX_MCAST_FILTERING_ADDRESSES)
-        addr_count = 0;
-    if (addr == NULL)
-        addr_count = 0;
-    len = roundup(sizeof(struct iwx_mcast_filter_cmd) + addr_count * ETHER_ADDR_LEN, 4);
-    XYLog("%s multicast count=%d bssid=%s\n", __FUNCTION__, count, ether_sprintf(ic->ic_bss->ni_bssid));
-    cmd = (struct iwx_mcast_filter_cmd *)malloc(len, 0, 0);
+
+    if (count < 0 || (count > 0 && addr == NULL))
+        return kIOReturnBadArgument;
+    if ((com.sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR)) ||
+        ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL)
+        return kIOReturnSuccess;
+    len = roundup(sizeof(struct iwx_mcast_filter_cmd), 4);
+    XYLog("%s multicast count=%d pass_all=1 bssid=%s\n", __FUNCTION__, count, ether_sprintf(ic->ic_bss->ni_bssid));
+    cmd = (struct iwx_mcast_filter_cmd *)malloc(len, 0, M_NOWAIT | M_ZERO);
     if (!cmd)
-        return kIOReturnError;
-    cmd->pass_all = addr_count == 0;
-    cmd->count = addr_count;
+        return kIOReturnNoMemory;
+    cmd->filter_own = 1;
     cmd->port_id = 0;
+    cmd->count = 0;
+    cmd->pass_all = 1;
     IEEE80211_ADDR_COPY(cmd->bssid, ic->ic_bss->ni_bssid);
-    if (addr_count > 0)
-        memcpy(cmd->addr_list,
-               addr->bytes, ETHER_ADDR_LEN * cmd->count);
     err = iwx_send_cmd_pdu(&com, IWX_MCAST_FILTER_CMD, IWX_CMD_ASYNC, len,
                      cmd);
     ::free(cmd);
@@ -3337,6 +3345,7 @@ iwx_stop_device(struct iwx_softc *sc)
 #endif
     btCoex.reset();
     task_del(systq, &sc->bt_coex_task);
+    iwx_preserve_regulatory();
     regulatory.reset();
     memset(sc->sc_ic.ic_beacon_hint, 0, sizeof(sc->sc_ic.ic_beacon_hint));
     sc->sc_ic.ic_beacon_hint_mcc = 0;
@@ -9855,10 +9864,15 @@ iwx_mcc_update(struct iwx_softc *sc, struct iwx_mcc_chub_notif *notif)
 {
     if (!sc->sc_nvm.lar_enabled || (sc->sc_flags & IWX_FLAG_SHUTDOWN)) return;
     ++regulatory.notifications;
-    // Intel ignores Wi-Fi-originated country changes while associated.
-    if (sc->sc_ic.ic_state == IEEE80211_S_RUN && notif->source_id == IWX_MCC_SOURCE_WIFI)
-        return;
     const uint16_t mcc = le16toh(notif->mcc);
+    const bool currentWorld = !regulatory.valid || regulatory.mappedMCC == 0 ||
+        regulatory.mappedMCC == 0x3030 || regulatory.mappedMCC == 0x5a5a;
+    const bool incomingCountry = (mcc >> 8) >= 'A' && (mcc >> 8) <= 'Z' &&
+        (mcc & 0xff) >= 'A' && (mcc & 0xff) <= 'Z' && mcc != 0x5a5a;
+    // Ignore Wi-Fi-originated country changes while associated unless leaving world domain.
+    if (sc->sc_ic.ic_state == IEEE80211_S_RUN && notif->source_id == IWX_MCC_SOURCE_WIFI &&
+        !(currentWorld && incomingCountry))
+        return;
     if (regulatory.valid && !regulatory.pending && !regulatory.running &&
         mcc == regulatory.mappedMCC && notif->source_id == regulatory.mappedSource)
         return;
@@ -9868,6 +9882,54 @@ iwx_mcc_update(struct iwx_softc *sc, struct iwx_mcc_chub_notif *notif)
     ++regulatory.serial;
     // RX must return before a synchronous MCC command can receive its reply.
     if (!regulatory.running) iwx_add_task(sc, systq, &sc->mcc_task);
+}
+
+void ItlIwx::
+iwx_preserve_regulatory()
+{
+    const uint16_t mcc = regulatory.mappedMCC;
+    const bool confirmed = regulatory.valid &&
+        (mcc >> 8) >= 'A' && (mcc >> 8) <= 'Z' &&
+        (mcc & 0xff) >= 'A' && (mcc & 0xff) <= 'Z' &&
+        mcc != 0x5a5a;
+    if (confirmed) {
+        preservedRegulatoryMCC = mcc;
+        preservedRegulatorySource = regulatory.mappedSource;
+    }
+}
+
+int ItlIwx::
+iwx_init_regulatory(struct iwx_softc *sc)
+{
+    int err = iwx_send_update_mcc_cmd(sc, "ZZ");
+    if (err)
+        return err;
+    const uint16_t current = regulatory.mappedMCC;
+    const bool isWorld = !regulatory.valid || current == 0 ||
+        current == 0x3030 || current == 0x5a5a;
+    const uint16_t saved = preservedRegulatoryMCC;
+    const bool hasSaved = (saved >> 8) >= 'A' && (saved >> 8) <= 'Z' &&
+        (saved & 0xff) >= 'A' && (saved & 0xff) <= 'Z' &&
+        saved != 0x5a5a;
+    if (!isWorld || !hasSaved)
+        return 0;
+    const char alpha2[3] = {
+        static_cast<char>(saved >> 8),
+        static_cast<char>(saved & 0xff),
+        0
+    };
+    const uint8_t source =
+        (preservedRegulatorySource == IWX_MCC_SOURCE_WIFI ||
+         preservedRegulatorySource == IWX_MCC_SOURCE_MCC_API)
+        ? preservedRegulatorySource
+        : IWX_MCC_SOURCE_WIFI;
+    int restoreErr = iwx_send_update_mcc_cmd(sc, alpha2, source);
+    if (restoreErr == ENXIO)
+        return restoreErr;
+    if (restoreErr)
+        XYLog("%s: could not restore LAR country %s (error %d)\n",
+              DEVNAME(sc), alpha2, restoreErr);
+    return 0;
 }
 
 void ItlIwx::iwx_mcc_task(void *arg)
@@ -10370,11 +10432,6 @@ iwx_scan(struct iwx_softc *sc)
         XYLog("%s: could not initiate scan\n", DEVNAME(sc));
         return err;
     }
-    
-#ifdef AIRPORT_WCL
-    // A missing or moved AP must fall back to all channels on the next scan.
-    ic->ic_wcl_join_channel = 0;
-#endif
 
     /*
      * The current mode might have been fixed during association.
@@ -12518,7 +12575,7 @@ iwx_init_hw(struct iwx_softc *sc)
     }
     
     if (sc->sc_nvm.lar_enabled) {
-        err = iwx_send_update_mcc_cmd(sc, "ZZ");
+        err = iwx_init_regulatory(sc);
         if (err) {
             XYLog("%s: could not init LAR (error %d)\n",
                    DEVNAME(sc), err);

@@ -27,6 +27,7 @@ struct RadioState {
     uint8_t realtimePeers[4][6];
     uint64_t idleEligibleSinceUS, lastIdleProbeUS;
     uint64_t idleUnbinds, idleRebinds;
+    bool infraAssociated;
     bool infraRealtimeActive;
     bool infraRealtimeSampled;
     bool idleSingle5GSocial;
@@ -49,6 +50,7 @@ struct RadioState {
     static constexpr uint64_t InfraRealtimeProbeWindowUS = 21000ULL;
     static constexpr uint64_t InfraRealtimeProbeLeadUS = 3000ULL;
     void clearInfraRealtime() {
+        infraAssociated = false;
         infraRealtimeActive = false;
         infraRealtimeSampled = false;
         infraChannel = 0;
@@ -404,6 +406,7 @@ struct RadioState {
         }
         if (!idleEligibleSinceUS)
             idleEligibleSinceUS = nowUS;
+        const bool associatedIdle = infraAssociated || infraRealtimeActive;
         const uint64_t graceUS = infraRealtimeActive ? InfraRealtimeIdleGraceUS : 3000000ULL;
         const bool social5G = windowChannel == 149 || windowChannel == 44;
         const bool social24G = windowChannel == 6;
@@ -411,12 +414,12 @@ struct RadioState {
         if (nowUS < idleEligibleSinceUS || nowUS - idleEligibleSinceUS < graceUS) {
             idleProbeEndUS = 0;
             idleProbeChannel = 0;
-            if (infraRealtimeActive && windowChannel &&
+            if (associatedIdle && windowChannel &&
                 (social5G || !lastIdleProbeUS || lastIdleProbeUS < idleEligibleSinceUS))
                 lastIdleProbeUS = nowUS;
             return false;
         }
-        if (!infraRealtimeActive) {
+        if (!associatedIdle) {
             idleProbeEndUS = 0;
             idleProbeChannel = 0;
             const bool probeDue = socialChannel &&

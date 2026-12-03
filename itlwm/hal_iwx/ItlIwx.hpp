@@ -177,6 +177,8 @@ class ItlIwx : public ItlHalService, ItlDriverInfo, ItlDriverController {
 public:
     IwxBTCoexState btCoex = {};
     IwxRegulatoryState regulatory = {};
+    uint16_t preservedRegulatoryMCC = 0;
+    uint8_t preservedRegulatorySource = 0;
     
     //kext
     void free() override;
@@ -427,6 +429,8 @@ public:
     static void    iwx_chan_ctxt_task(void *);
     static void    iwx_mcc_task(void *);
     void iwx_publish_regulatory(struct iwx_softc *);
+    void iwx_preserve_regulatory();
+    int iwx_init_regulatory(struct iwx_softc *);
     static void    iwx_updateprot(struct ieee80211com *);
     static void    iwx_updateslot(struct ieee80211com *);
     static void    iwx_updateedca(struct ieee80211com *);

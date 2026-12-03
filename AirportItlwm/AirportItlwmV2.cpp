@@ -672,6 +672,30 @@ mirrorLinkStatusProperty(UInt32 status)
         fNetIf->setProperty(kIOLinkStatus, static_cast<unsigned long long>(status), 32);
 }
 
+#ifdef AIRPORT_WCL
+void AirportItlwm::
+clearDeferredLinkStatus()
+{
+    wclLinkStatusDeferred = false;
+    wclDeferredLinkStatus = 0;
+    wclDeferredLinkSpeed = 0;
+}
+
+void AirportItlwm::
+flushDeferredLinkStatus()
+{
+    if (!wclLinkStatusDeferred)
+        return;
+    const UInt32 status = wclDeferredLinkStatus;
+    const UInt64 speed = wclDeferredLinkSpeed;
+    clearDeferredLinkStatus();
+    if (fNetIf)
+        AirportWCL::setJoinAwaitingLink(fNetIf, false);
+    if (status & kIONetworkLinkActive)
+        setLinkStatus(status, getCurrentMedium(), speed);
+}
+#endif
+
 bool AirportItlwm::
 setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed, OSData * data)
 {
@@ -681,7 +705,21 @@ setLinkStatus(UInt32 status, const IONetworkMedium * activeMedium, UInt64 speed,
         speed = (ic->ic_bss && ic->ic_bss->ni_txrate_kbps) ?
             (uint64_t(ic->ic_bss->ni_txrate_kbps) * 1000ULL) : 866700000ULL;
     }
-    if (status == currentStatus) {
+#ifdef AIRPORT_WCL
+    if ((status & kIONetworkLinkActive) && fNetIf && AirportWCL::isJoinAwaitingLink(fNetIf)) {
+        wclLinkStatusDeferred = true;
+        wclDeferredLinkStatus = status;
+        wclDeferredLinkSpeed = speed;
+        getCommandGate()->runAction(setLinkStateGated, (void *)kIO80211NetworkLinkUp, (void *)0);
+        return true;
+    }
+    const bool wasDeferred = wclLinkStatusDeferred;
+    if (!(status & kIONetworkLinkActive) && wclLinkStatusDeferred)
+        clearDeferredLinkStatus();
+#else
+    const bool wasDeferred = false;
+#endif
+    if (status == currentStatus && !wasDeferred) {
         if ((status & kIONetworkLinkActive) && speed) {
             super::setLinkStatus(status, activeMedium ? activeMedium : getCurrentMedium(), speed, data);
             mirrorLinkStatusProperty(status);
@@ -736,9 +774,11 @@ setLinkStateGated(OSObject *target, void *arg0, void *arg1, void *arg2, void *ar
 {
     AirportItlwm *that = OSDynamicCast(AirportItlwm, target);
 #ifdef AIRPORT_WCL
-    that->bsdInterface->setLinkState((IO80211LinkState)(uint64_t)arg0);
+    const auto state = (IO80211LinkState)(uint64_t)arg0;
+    if (!(state == kIO80211NetworkLinkUp && that->wclLinkStatusDeferred))
+        that->bsdInterface->setLinkState(state);
     static_cast<AirportItlwmSkywalkInterface *>(that->fNetIf)->handleWCLLink(
-        (IO80211LinkState)(uint64_t)arg0 == kIO80211NetworkLinkUp);
+        state == kIO80211NetworkLinkUp);
     return kIOReturnSuccess;
 #else
     IOReturn ret = that->fNetIf->setLinkState((IO80211LinkState)(uint64_t)arg0, (unsigned int)(uint64_t)arg1);
@@ -928,7 +968,9 @@ IOReturn AirportItlwm::setHardwareAddress(const void *addrP, UInt32 addrBytes)
     const UInt8 *address = static_cast<const UInt8 *>(addrP);
     auto ic = fHalService->get80211Controller();
     bool initializing = (ic->ic_if.if_flags & IFF_UP) && !(ic->ic_if.if_flags & IFF_RUNNING);
-    auto update = AirportWCL::planMacUpdate(ic->ic_myaddr, address, addrBytes, initializing);
+    bool blockDuringInit = initializing &&
+        (ic->ic_wcl_mac_reconfig || ic->ic_state > IEEE80211_S_SCAN);
+    auto update = AirportWCL::planMacUpdate(ic->ic_myaddr, address, addrBytes, blockDuringInit);
     if (update == AirportWCL::MacUpdate::Invalid)
         return kIOReturnBadArgument;
     if (update == AirportWCL::MacUpdate::Busy) {

@@ -157,6 +157,8 @@ IOReturn AirportItlwmSkywalkInterface::stopWCLGated(
 {
     auto self = static_cast<AirportItlwmSkywalkInterface *>(arg);
     self->portAuthorized = false;
+    AirportWCL::setJoinAwaitingLink(self, false);
+    AirportWCL::clearDeferredLinkStatus(self->instance);
 #ifdef KERNEL
     self->wclLastLiveBgscanUS = 0;
     AirportWCL::resetSplitScanBurst(self, true);
@@ -709,11 +711,11 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     bool enterprise = auth == AirportWCL::LegacyAuth::Enterprise;
     bool supported = auth != AirportWCL::LegacyAuth::Invalid;
     ieee80211com *ic = fHalService->get80211Controller();
-    // Applying a private MAC restarts firmware asynchronously. WCL can issue
-    // the association before that restart has completed; keep one request
+    // Applying a private MAC or bringing up firmware restarts the adapter asynchronously.
+    // WCL can issue the association before that init has completed; keep one request
     // until the HAL reports READY rather than making the user retry it.
-    if (supported && !joinPending && ic->ic_wcl_mac_reconfig &&
-        (ic->ic_if.if_flags & IFF_UP)) {
+    if (supported && !joinPending && (ic->ic_if.if_flags & IFF_UP) &&
+        (ic->ic_wcl_mac_reconfig || !(ic->ic_if.if_flags & IFF_RUNNING))) {
         deferredJoin = join;
         memcpy(joinBSSID, join.bssid, sizeof(joinBSSID));
         explicit_bzero(&join, sizeof(join));
@@ -828,6 +830,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     explicit_bzero(&join, sizeof(join));
     wclBssValid = false;
     joinPending = true;
+    AirportWCL::setJoinAwaitingLink(this, true);
     assocNotified = firstBeaconNotified = portAuthorized = false;
     wclAssociatedBeacons = 0;
     bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
@@ -837,6 +840,7 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
     AirportWCL::consumeAbortedScanInScanState(this);
     if (ic->ic_newstate && ic->ic_newstate(ic, IEEE80211_S_SCAN, -1)) {
         joinPending = false;
+        AirportWCL::setJoinAwaitingLink(this, false);
         joinTimer->cancelTimeout();
         ic->ic_wcl_join_requested = false;
         ic->ic_wcl_join_channel = 0;
@@ -880,6 +884,11 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     joinTimer->cancelTimeout();
     instance->postMessage(this, AirportWCL::ConnectComplete, &event, sizeof(event), true);
+    if (fHalService) {
+        ieee80211com *ic = fHalService->get80211Controller();
+        ic->ic_wcl_join_requested = false;
+        ic->ic_wcl_join_channel = 0;
+    }
     if (!status) {
 #ifdef KERNEL
         if (instance && instance->awdlInterface)
@@ -889,16 +898,18 @@ void AirportItlwmSkywalkInterface::finishWCLJoin(uint16_t status, uint16_t reaso
         portAuthorized = false;
         wclRoamLock = false;
         wclRealTimeMode = false;
+        AirportWCL::setJoinAwaitingLink(this, false);
+        AirportWCL::clearDeferredLinkStatus(instance);
 #ifdef KERNEL
         wclLastReportedRateBps = 0;
 #endif
         updateWCLLinkQuality(true);
-        ieee80211com *ic = fHalService->get80211Controller();
-        ic->ic_wcl_join_requested = false;
-        ic->ic_wcl_join_channel = 0;
-        clearWCLPMKSA();
-        ic->ic_wcl_enterprise = false;
-        explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+        if (fHalService) {
+            ieee80211com *ic = fHalService->get80211Controller();
+            clearWCLPMKSA();
+            ic->ic_wcl_enterprise = false;
+            explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
+        }
     }
 }
 
@@ -917,6 +928,8 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
     portAuthorized = false;
     wclRoamLock = false;
     wclRealTimeMode = false;
+    AirportWCL::setJoinAwaitingLink(this, false);
+    AirportWCL::clearDeferredLinkStatus(instance);
 #ifdef KERNEL
     wclLastLiveBgscanUS = 0;
     AirportWCL::resetSplitScanBurst(this);
@@ -924,6 +937,7 @@ IOReturn AirportItlwmSkywalkInterface::leaveWCLNetwork()
     updateWCLLinkQuality(true);
     joinPending = false;
     joinDeferred = false;
+    assocNotified = firstBeaconNotified = false;
     explicit_bzero(&deferredJoin, sizeof(deferredJoin));
     joinTimer->cancelTimeout();
     ic->ic_wcl_join_requested = false;
@@ -973,6 +987,15 @@ void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
         wclBssValid = false;
         instance->postMessage(this, AirportWCL::LinkStatus, &event, sizeof(event), true);
     }
+    if (!up && joinPending && assocNotified) {
+        ieee80211com *ic = fHalService ? fHalService->get80211Controller() : nullptr;
+        const uint16_t reason = (ic && ic->ic_deauth_reason) ? uint16_t(ic->ic_deauth_reason) : 1;
+        finishWCLJoin(1, reason, kIOReturnOffline);
+    }
+    if (!up && !joinPending) {
+        AirportWCL::setJoinAwaitingLink(this, false);
+        AirportWCL::clearDeferredLinkStatus(instance);
+    }
     if (up && joinPending && firstBeaconNotified)
         finishWCLJoin(0, 0, kIOReturnSuccess);
     updateWCLLinkQuality(true);
@@ -999,6 +1022,10 @@ void AirportItlwmSkywalkInterface::handleWCLAvailability(bool ready)
             finishWCLScan(kIOReturnOffline);
         if (!ic->ic_wcl_mac_reconfig || !joinDeferred)
             finishWCLJoin(1, 0, kIOReturnOffline);
+        if (!joinDeferred) {
+            AirportWCL::setJoinAwaitingLink(this, false);
+            AirportWCL::clearDeferredLinkStatus(instance);
+        }
         portAuthorized = false;
         wclRoamLock = false;
         wclRealTimeMode = false;
@@ -1167,6 +1194,11 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 if (portAuthorized)
                     finishWCLJoin(0, 0, kIOReturnSuccess);
             }
+            if (!joinPending && portAuthorized && firstBeaconNotified &&
+                wclAssociatedBeacons >= 5 && AirportWCL::isJoinAwaitingLink(this)) {
+                AirportWCL::setJoinAwaitingLink(this, false);
+                AirportWCL::flushDeferredLinkStatus(instance);
+            }
             break;
         }
         case IEEE80211_EVT_SCAN_DONE:
@@ -1235,16 +1267,28 @@ IOReturn AirportItlwmSkywalkInterface::setWCL_LINK_STATE_UPDATE(apple80211_wcl_u
     if (bytes[6]) {
         if (bytes[8])
             setCurrentApAddress(reinterpret_cast<ether_addr *>(data));
-        if (bytes[7])
+        if (bytes[7]) {
             setLinkState(kIO80211NetworkLinkUp, 0, false, 0);
+            AirportWCL::setJoinAwaitingLink(this, false);
+            AirportWCL::flushDeferredLinkStatus(instance);
+        }
     } else {
         uint32_t debounce = AirportWCL::read32(bytes + 12);
         setCurrentApAddress(nullptr);
         setLinkState(kIO80211NetworkLinkDown, 0, debounce != 0, debounce);
+        AirportWCL::setJoinAwaitingLink(this, false);
+        AirportWCL::clearDeferredLinkStatus(instance);
     }
     IOReturn status = kIOReturnSuccess;
 #else
     IOReturn status = IO80211InfraInterface::setWCL_LINK_STATE_UPDATE(data);
+    if (status == kIOReturnSuccess) {
+        AirportWCL::setJoinAwaitingLink(this, false);
+        if (linkState() == kIO80211NetworkLinkUp)
+            AirportWCL::flushDeferredLinkStatus(instance);
+        else
+            AirportWCL::clearDeferredLinkStatus(instance);
+    }
 #endif
     if (status == kIOReturnSuccess) {
         updateWCLLinkQuality(true);

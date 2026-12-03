@@ -717,6 +717,7 @@ struct IONetworkMedium {};
 struct OSData {};
 using ifnet_t = void *;
 
+#include "AirportItlwm/WCL/WCL.hpp"
 #define kIOLinkStatus "IOLinkStatus"
 enum {
     kIONetworkLinkValid = 1,
@@ -808,6 +809,14 @@ struct AirportItlwm : IO80211ControllerBase {
     AirportItlwmSkywalkInterface *fNetIf = &netIf;
     CommandGateStub gate;
     UInt32 currentStatus = 0;
+    bool wclLinkStatusDeferred = false;
+    UInt32 wclDeferredLinkStatus = 0;
+    UInt64 wclDeferredLinkSpeed = 0;
+    void clearDeferredLinkStatus() {
+        wclLinkStatusDeferred = false;
+        wclDeferredLinkStatus = 0;
+        wclDeferredLinkSpeed = 0;
+    }
 
     CommandGateStub *getCommandGate() { return &gate; }
     static IOReturn setLinkStateGated(OSObject *, void *, void *, void *, void *) { return 0; }

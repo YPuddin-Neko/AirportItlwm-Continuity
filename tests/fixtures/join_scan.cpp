@@ -61,14 +61,18 @@ int main() {
     ic.ic_wcl_join_requested = true; ic.ic_wcl_join_channel = 36;
     ItlIwx hal;
     assert(!hal.iwx_scan(&sc));
-    assert(hal.submitted == std::vector<unsigned>{36} && ic.ic_wcl_join_channel == 0);
+    // WCL owns clearing ic_wcl_join_channel on finishWCLJoin/leaveWCLNetwork so
+    // retried join scans stay pinned to the target channel until WCL clears it.
+    assert(hal.submitted == std::vector<unsigned>{36} && ic.ic_wcl_join_channel == 36);
+    assert(!hal.iwx_scan(&sc));
+    assert(hal.submitted == std::vector<unsigned>{36} && ic.ic_wcl_join_channel == 36);
+    ic.ic_wcl_join_channel = 0;
     assert(!hal.iwx_scan(&sc));
     assert((hal.submitted == std::vector<unsigned>{1, 36, 40}));
     ic.ic_wcl_join_channel = 36; hal.scanError = 1;
     assert(hal.iwx_scan(&sc) && ic.ic_wcl_join_channel == 36);
     hal.scanError = 0;
-    assert(!hal.iwx_scan(&sc) && ic.ic_wcl_join_channel == 0);
-    ic.ic_wcl_join_channel = 36;
+    assert(!hal.iwx_scan(&sc) && ic.ic_wcl_join_channel == 36);
     hal.iwx_umac_scan(&sc, 1); // Background scans must not inherit the join hint.
     assert((hal.submitted == std::vector<unsigned>{1, 36, 40}));
     ic.ic_wcl_scan_requested = ic.ic_wcl_scan_restricted = true;
