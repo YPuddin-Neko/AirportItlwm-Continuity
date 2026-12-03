@@ -82,6 +82,8 @@ struct TXBlockAckQueue {
     static constexpr unsigned DemandThreshold = 16;
     static constexpr unsigned MaxConsecutiveFailures = 8;
     static constexpr uint64_t RetryDelayUS = 20000000;
+    static constexpr uint64_t IdleRetireUS = 10000000ULL;
+    static constexpr uint64_t InfraRealtimeIdleRetireUS = 5000000ULL;
     static constexpr uint64_t RecoveryDelayUS = 250000;
     static constexpr uint64_t ReceiveProbeDurationUS = 60000;
     static constexpr uint64_t HeavyIdleHandoverUS = 500000;
@@ -107,6 +109,11 @@ struct TXBlockAckQueue {
     uint64_t negotiations, agreements, pauses, resumes, recoveries;
 
     bool forPeer(const uint8_t *address) const { return phase != Idle && sameAddress(peer, address); }
+
+    bool idleExpired(uint64_t now, uint64_t idleUS) const {
+        const uint64_t activityUS = lastDataUS ? lastDataUS : lastProgressUS;
+        return activityUS != 0 && now >= activityUS && now - activityUS >= idleUS;
+    }
 
     static constexpr bool isFatalTXStatus(uint8_t status) {
         // Intel firmware fatal TX statuses: RFKILL_FLUSH (0x86), HOST_ABORTED (0x89),

@@ -27,6 +27,7 @@ struct RadioState {
     uint8_t realtimePeers[4][6];
     uint64_t idleEligibleSinceUS, lastIdleProbeUS;
     uint64_t idleUnbinds, idleRebinds;
+    uint32_t idleBlockMask;
     bool infraAssociated;
     bool infraRealtimeActive;
     bool infraRealtimeSampled;
@@ -39,6 +40,24 @@ struct RadioState {
     uint64_t infraRealtimeWindowPackets;
     uint64_t infraRealtimeHoldUntilUS;
     uint64_t idleProbeEndUS;
+    enum IdleBlockBit : uint32_t {
+        IdleBlockNone = 0U,
+        IdleBlockRXBA = 1U << 0,
+        IdleBlockSchedule = 1U << 1,
+        IdleBlockActivePeer = 1U << 2,
+        IdleBlockUnicastOrBA = 1U << 3,
+        IdleBlockTxQueue = 1U << 4,
+        IdleBlockImmediateBroadcast = 1U << 5,
+        IdleBlockLLW = 1U << 6,
+        IdleBlockRealtimeSession = 1U << 7,
+        IdleBlockTXBA = 1U << 8,
+        IdleBlockHeavyData = 1U << 9,
+        IdleBlockRXPayloadCooldown = 1U << 10,
+        IdleBlockGrace = 1U << 11,
+        IdleBlockProbe = 1U << 12
+    };
+    static constexpr uint64_t IdleRXCooldownUS = 5000000ULL;
+    static constexpr uint64_t InfraRealtimeLightRXCooldownUS = 2000000ULL;
     static constexpr uint64_t InfraRealtimeWindowUS = 1000000ULL;
     static constexpr uint64_t InfraRealtimeHoldUS = 5000000ULL;
     static constexpr uint64_t InfraRealtimePacketThreshold = 10ULL;
@@ -391,22 +410,49 @@ struct RadioState {
         uint16_t idleHomeChannel = 0;
         bool bridgeInfraToWide = false;
     };
+    uint64_t lightUnicastCooldownUS(uint64_t nowUS) const {
+        const bool heavyRecent = (lastHeavyRXPayloadUS && nowUS >= lastHeavyRXPayloadUS &&
+            nowUS - lastHeavyRXPayloadUS < IdleRXCooldownUS) ||
+            (blockAckTX.lastHeavyDataUS && nowUS >= blockAckTX.lastHeavyDataUS &&
+            nowUS - blockAckTX.lastHeavyDataUS < IdleRXCooldownUS);
+        return (infraRealtimeActive && !heavyRecent) ?
+            InfraRealtimeLightRXCooldownUS : IdleRXCooldownUS;
+    }
     bool evaluateIdleUnbind(uint64_t nowUS, uint16_t windowChannel, bool baseIdleCandidate,
-                            GrantPolicy &policy, uint16_t &serviceChannel) {
-        const bool idleCandidate = baseIdleCandidate && !realtimeSessionMask &&
-            blockAckTX.phase == TXBlockAckQueue::Idle &&
-            !heavyReceiveActive(nowUS) && !heavyTransmitActive(nowUS) &&
-            (!lastRXPayloadUS || (nowUS >= lastRXPayloadUS &&
-             nowUS - lastRXPayloadUS >= 5000000ULL));
-        if (!idleCandidate) {
+                            GrantPolicy &policy, uint16_t &serviceChannel,
+                            uint32_t externalBlockMask = 0U,
+                            bool transientBroadcast = false) {
+        uint32_t mask = externalBlockMask;
+        if (!baseIdleCandidate && !transientBroadcast && !mask)
+            mask |= IdleBlockSchedule;
+        if (realtimeSessionMask)
+            mask |= IdleBlockRealtimeSession;
+        if (blockAckTX.phase != TXBlockAckQueue::Idle)
+            mask |= IdleBlockTXBA;
+        if (heavyReceiveActive(nowUS) || heavyTransmitActive(nowUS))
+            mask |= IdleBlockHeavyData;
+        const uint64_t rxCooldownUS = lightUnicastCooldownUS(nowUS);
+        if (lastRXPayloadUS && (nowUS < lastRXPayloadUS ||
+            nowUS - lastRXPayloadUS < rxCooldownUS))
+            mask |= IdleBlockRXPayloadCooldown;
+        const bool hardBlocked = (mask & ~uint32_t(IdleBlockImmediateBroadcast)) != 0U ||
+            (!baseIdleCandidate && !transientBroadcast);
+        if (hardBlocked) {
             idleEligibleSinceUS = 0;
             idleProbeEndUS = 0;
             idleProbeChannel = 0;
+            idleBlockMask = mask;
+            return false;
+        }
+        const bool associatedIdle = infraAssociated || infraRealtimeActive;
+        if (transientBroadcast) {
+            idleProbeEndUS = 0;
+            idleProbeChannel = 0;
+            idleBlockMask = mask | IdleBlockImmediateBroadcast;
             return false;
         }
         if (!idleEligibleSinceUS)
             idleEligibleSinceUS = nowUS;
-        const bool associatedIdle = infraAssociated || infraRealtimeActive;
         const uint64_t graceUS = infraRealtimeActive ? InfraRealtimeIdleGraceUS : 3000000ULL;
         const bool social5G = windowChannel == 149 || windowChannel == 44;
         const bool social24G = windowChannel == 6;
@@ -417,6 +463,7 @@ struct RadioState {
             if (associatedIdle && windowChannel &&
                 (social5G || !lastIdleProbeUS || lastIdleProbeUS < idleEligibleSinceUS))
                 lastIdleProbeUS = nowUS;
+            idleBlockMask = IdleBlockGrace;
             return false;
         }
         if (!associatedIdle) {
@@ -429,15 +476,20 @@ struct RadioState {
                 lastIdleProbeUS = nowUS;
             const bool inProbeWindow = socialChannel && lastIdleProbeUS &&
                 nowUS >= lastIdleProbeUS && nowUS - lastIdleProbeUS < 70000ULL;
-            if (inProbeWindow)
+            if (inProbeWindow) {
+                idleBlockMask = IdleBlockProbe;
                 return false;
+            }
             policy.unbindIdle = true;
             serviceChannel = 0;
+            idleBlockMask = IdleBlockNone;
             return true;
         }
         if (idleProbeEndUS && windowChannel && windowChannel == idleProbeChannel &&
-            nowUS >= lastIdleProbeUS && nowUS < idleProbeEndUS)
+            nowUS >= lastIdleProbeUS && nowUS < idleProbeEndUS) {
+            idleBlockMask = IdleBlockProbe;
             return false;
+        }
         idleProbeEndUS = 0;
         idleProbeChannel = 0;
         const uint64_t sinceProbeUS = (lastIdleProbeUS && nowUS >= lastIdleProbeUS) ?
@@ -452,10 +504,12 @@ struct RadioState {
             lastIdleProbeUS = nowUS;
             idleProbeEndUS = nowUS + InfraRealtimeProbeWindowUS;
             idleProbeChannel = windowChannel;
+            idleBlockMask = IdleBlockProbe;
             return false;
         }
         policy.unbindIdle = true;
         serviceChannel = 0;
+        idleBlockMask = IdleBlockNone;
         return true;
     }
     struct {

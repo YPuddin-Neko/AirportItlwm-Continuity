@@ -1517,6 +1517,7 @@ void ItlIwx::serviceAWDLTXBlockAck()
                 owner.dialog = uint8_t(owner.cookie);
                 if (!owner.dialog) owner.dialog = 1;
                 owner.attempts = 0; owner.nextAskUS = 0; owner.lastAskAcked = false;
+                owner.lastDataUS = owner.lastProgressUS = awdlRadioNow();
                 ++owner.negotiations;
             }
         }
@@ -1538,6 +1539,22 @@ void ItlIwx::serviceAWDLTXBlockAck()
         com.txq[owner.queue].queued && awdlRadioNow() - owner.lastProgressUS >= 2000000) {
         ++awdlRadio.blockAckTXStats.retireStalls;
         owner.retire(awdlRadioNow());
+    }
+    if (!error && (owner.phase == TXBlockAckQueue::Agreed || owner.phase == TXBlockAckQueue::Asking) &&
+        owner.configured && !owner.managementToken && !com.txq[owner.queue].queued) {
+        const uint64_t txNow = awdlRadioNow();
+        const uint64_t txIdleUS = awdlRadio.infraRealtimeActive ?
+            TXBlockAckQueue::InfraRealtimeIdleRetireUS : TXBlockAckQueue::IdleRetireUS;
+        if (owner.receiveProbeUntilUS <= txNow &&
+            !AirportAWDL::hasRealtimePeerOn(awdlRadio, owner.peer) &&
+            !awdlRadio.heavyTransmitActive(txNow) &&
+            !awdlPeers.findCached(owner.peer) &&
+            owner.idleExpired(txNow, txIdleUS)) {
+            owner.releasePeer = true;
+            memset(owner.handoverPeer, 0, sizeof(owner.handoverPeer));
+            owner.handoverFrames = 0;
+            owner.retire(txNow, owner.phase != TXBlockAckQueue::Agreed);
+        }
     }
     if (!error && owner.phase == TXBlockAckQueue::Retiring) {
         if (owner.releasePeer && !awdlPeers.find(owner.peer, awdlRadioNow())) owner.needDelba = false;
@@ -1563,10 +1580,9 @@ void ItlIwx::serviceAWDLTXBlockAck()
                     if (!active) {
                         error = removeAWDLBlockAckPeer(index);
                         if (epoch != dmaEpoch) return;
-                        if (!error) {
+                        if (!error && unicastAddress(nextPeer)) {
                             ++awdlRadio.blockAckTXStats.handovers;
-                            if (unicastAddress(nextPeer))
-                                owner.demand(nextPeer, nextHeavy ? TXBlockAckQueue::HeavyFrameBytes : 0, awdlRadioNow(), true, true);
+                            owner.demand(nextPeer, nextHeavy ? TXBlockAckQueue::HeavyFrameBytes : 0, awdlRadioNow(), true, true);
                         }
                     }
                 } else {
@@ -1575,9 +1591,11 @@ void ItlIwx::serviceAWDLTXBlockAck()
                     if (!error) {
                         const uint64_t retryDelay = owner.wasAgreed ?
                             TXBlockAckQueue::RecoveryDelayUS : TXBlockAckQueue::RetryDelayUS;
+                        const uint64_t retryNow = awdlRadioNow();
                         owner.phase = TXBlockAckQueue::Asking;
                         owner.managementToken = 0;
-                        owner.retryDialog(awdlRadioNow(), retryDelay);
+                        owner.lastDataUS = owner.lastProgressUS = retryNow;
+                        owner.retryDialog(retryNow, retryDelay);
                     }
                 }
             } else if (awdlRadioNow() >= owner.retireDeadlineUS) {
@@ -2018,6 +2036,7 @@ int ItlIwx::prepareAWDLBlockAck(const AirportAWDL::BlockAckRequest &request, uin
         session.firmware = true;
         session.request = request;
         session.cookie = ++awdlBA.nextCookie;
+        session.lastDataUS = awdlRadioNow();
         uint32_t status = IWX_ADD_STA_SUCCESS;
         const int err = iwx_send_cmd_pdu_status(&com, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
         if (epoch != dmaEpoch) return ENXIO;
@@ -2040,6 +2059,7 @@ int ItlIwx::prepareAWDLBlockAck(const AirportAWDL::BlockAckRequest &request, uin
         iwx_init_reorder_buffer(&rxba.reorder_buf, request.ssn, blockAckWindow(request));
         rxba.baid = baid;
         session.baidPlusOne = baid + 1;
+        session.lastDataUS = awdlRadioNow();
         if (!wanted() || (peer.removeTids & (1U << request.tid))) return ECANCELED;
         cookie = session.cookie;
         ++awdlBA.accepted;
@@ -2135,14 +2155,32 @@ void ItlIwx::serviceAWDLBlockAck()
         const auto *cached = awdlPeers.findCached(peer.address);
         const bool keepRealtime = observed && AirportAWDL::hasRealtimePeerOn(awdlRadio, peer.address);
         const bool keepCached = cached && canProvision();
-        const bool keepStation = (cached || keepRealtime || activeUnicastPeer(observed, now)) && canProvision();
+        const bool peerActiveUnicast = activeUnicastPeer(observed, now);
+        const bool keepStation = (cached || keepRealtime || peerActiveUnicast) && canProvision();
         if (!observed && !keepCached) {
             error = removeAWDLBlockAckPeer(i);
             if (epoch != dmaEpoch) return;
             continue;
         }
+        const uint64_t rxIdleUS = awdlRadio.infraRealtimeActive ?
+            BlockAckState::InfraRealtimeIdleRetireUS : BlockAckState::IdleRetireUS;
         for (unsigned tid = 0; tid < BlockAckState::TIDCount && !error; ++tid) {
             auto &session = peer.sessions[tid];
+            if (session.firmware && !session.endDeadlineUS && !(peer.removeTids & (1U << tid)) &&
+                !keepRealtime && !keepCached && !peerActiveUnicast &&
+                !awdlRadio.heavyReceiveActive(now) &&
+                session.idleExpired(now, rxIdleUS)) {
+                bool hasBuffered = false;
+                if (session.baidPlusOne && session.baidPlusOne <= IWX_MAX_BAID) {
+                    const auto &rxba = com.sc_rxba_data[session.baidPlusOne - 1];
+                    if (rxba.baid == session.baidPlusOne - 1 &&
+                        rxba.sta_id == BlockAckState::FirstStation + i &&
+                        rxba.tid == tid && rxba.reorder_buf.num_stored)
+                        hasBuffered = true;
+                }
+                if (!hasBuffered)
+                    requestAWDLBlockAckEnd(BlockAckState::FirstStation + i, tid);
+            }
             if (session.endDeadlineUS && awdlRadioNow() >= session.endDeadlineUS)
                 peer.removeTids |= 1U << tid;
             if (peer.removeTids & (1U << tid)) {
@@ -2242,15 +2280,15 @@ bool ItlIwx::receiveAWDLReordered(mbuf_t m, struct iwx_rx_mpdu_desc *desc, struc
         const uint16_t barSSN = le16(frame + 18) >> 4;
         if (tid >= BlockAckState::TIDCount || !awdlRadio.ready ||
             awdlRadio.stopPending || awdlRadio.fault) return drop();
-        const BlockAckState::Peer *matchedPeer = nullptr;
-        for (const auto &peer : awdlBA.peers) {
+        BlockAckState::Peer *matchedPeer = nullptr;
+        for (auto &peer : awdlBA.peers) {
             if (peer.station && peer.epoch == dmaEpoch && sameAddress(peer.address, frame + 10)) {
                 matchedPeer = &peer;
                 break;
             }
         }
         if (!matchedPeer) return drop();
-        const auto &session = matchedPeer->sessions[tid];
+        auto &session = matchedPeer->sessions[tid];
         if (!session.firmware || !session.baidPlusOne ||
             (matchedPeer->removeTids & (1U << tid)) || session.endDeadlineUS) {
             mbuf_freem(m);
@@ -2262,6 +2300,8 @@ bool ItlIwx::receiveAWDLReordered(mbuf_t m, struct iwx_rx_mpdu_desc *desc, struc
         if (rxba.baid != baid || rxba.tid != tid || !awdlRXBAOwned(&rxba) ||
             rxba.reorder_buf.removed || !rxba.reorder_buf.buf_size)
             return drop();
+        const uint64_t barNow = awdlRadioNow();
+        session.lastDataUS = barNow;
         auto seqLess = [](uint16_t a, uint16_t b) {
             return ((uint16_t(a - b) & 0xfffU) > 2048U);
         };
@@ -2281,7 +2321,6 @@ bool ItlIwx::receiveAWDLReordered(mbuf_t m, struct iwx_rx_mpdu_desc *desc, struc
             iwx_release_frames(&com, nullptr, &rxba, &buf, buf.head_sn, ml);
         }
         ++awdlBA.barFrames;
-        const uint64_t barNow = awdlRadioNow();
         if (!awdlRadio.llwRealtime && !awdlRadio.heavyReceiveActive(barNow) &&
             !awdlRadio.heavyTransmitActive(barNow))
             publishAWDLReceive();
@@ -2301,7 +2340,7 @@ bool ItlIwx::receiveAWDLReordered(mbuf_t m, struct iwx_rx_mpdu_desc *desc, struc
         station < BlockAckState::FirstStation || station >= BlockAckState::FirstStation + BlockAckState::PeerCount)
         return drop();
     auto &rxba = com.sc_rxba_data[baid];
-    const auto &peer = awdlBA.peers[station - BlockAckState::FirstStation];
+    auto &peer = awdlBA.peers[station - BlockAckState::FirstStation];
     if (rxba.baid != baid || rxba.sta_id != station || rxba.tid != tid || !awdlRXBAOwned(&rxba) ||
         !sameAddress(frame + 10, peer.address) || (!rxba.reorder_buf.valid && (reorder & IWX_RX_MPDU_REORDER_BA_OLD_SN)))
         return drop();
@@ -2311,6 +2350,8 @@ bool ItlIwx::receiveAWDLReordered(mbuf_t m, struct iwx_rx_mpdu_desc *desc, struc
         const uint64_t rxNow = awdlRadioNow();
         awdlRadio.lastRXPayloadUS = rxNow;
         if (mbuf_len(m) >= 512) awdlRadio.lastHeavyRXPayloadUS = rxNow;
+        if (tid < BlockAckState::TIDCount && peer.sessions[tid].firmware)
+            peer.sessions[tid].lastDataUS = rxNow;
     }
     ieee80211_rxinfo rxi = {};
     const uint32_t gp2 = com.sc_device_family >= IWX_DEVICE_FAMILY_AX210 ?
@@ -2331,8 +2372,10 @@ void ItlIwx::completeAWDLTx(struct iwx_tx_data *data, bool acknowledged, bool fl
     if ((data->flags & IWX_TXDATA_FLAG_AWDL_BA) && tx.configured &&
         tx.epoch == dmaEpoch && data->awdlBACookie == tx.cookie) {
         tx.lastProgressUS = awdlRadioNow();
-        if (acknowledged) tx.consecutiveFailures = 0;
-        else if (!flushed && tx.phase == AirportAWDL::TXBlockAckQueue::Agreed) {
+        if (acknowledged) {
+            tx.consecutiveFailures = 0;
+            tx.lastDataUS = tx.lastProgressUS;
+        } else if (!flushed && tx.phase == AirportAWDL::TXBlockAckQueue::Agreed) {
             if (!keepAgreed || ++tx.consecutiveFailures >= AirportAWDL::TXBlockAckQueue::MaxConsecutiveFailures) {
                 ++awdlRadio.blockAckTXStats.retireFailures;
                 tx.retire(tx.lastProgressUS);
@@ -2580,6 +2623,7 @@ int ItlIwx::transmitAWDL(mbuf_t packet, uint64_t token, uint64_t deadlineUS)
     int error = iwx_tx(&com, packet, nullptr, 0, queue, token, 0, deadlineUS);
     if (!error) {
         ++awdlRadio.submitted;
+        if (blockAck) tx.lastDataUS = awdlRadioNow();
         if (data && !lowLatency && !ptpQoSBypass && AirportAWDL::unicastAddress(destination))
             noteAWDLTXBlockAck(destination, size);
     }

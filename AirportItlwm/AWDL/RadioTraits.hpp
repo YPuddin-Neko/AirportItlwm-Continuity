@@ -66,14 +66,39 @@ inline auto idleRebindsCount(const R &r, int) -> decltype(r.idleRebinds) {
 template <typename R>
 inline uint64_t idleRebindsCount(const R &, long) { return 0ULL; }
 
+template <typename R>
+inline auto idleBlockMaskValue(const R &r, int) -> decltype(r.idleBlockMask) {
+    return r.idleBlockMask;
+}
+template <typename R>
+inline uint32_t idleBlockMaskValue(const R &, long) { return 0U; }
+
+template <typename R>
+inline auto lightUnicastCooldown(const R &r, uint64_t nowUS, int)
+    -> decltype(r.lightUnicastCooldownUS(nowUS)) {
+    return r.lightUnicastCooldownUS(nowUS);
+}
+template <typename R>
+inline uint64_t lightUnicastCooldown(const R &, uint64_t, long) { return 5000000ULL; }
+
 template <typename R, typename P>
-inline auto evalIdleUnbind(R &r, uint64_t nowUS, uint16_t winChan, bool baseIdle,
-                           P &policy, uint16_t &svcChan, int)
+inline auto evalIdleUnbindExt(R &r, uint64_t nowUS, uint16_t winChan, bool baseIdle,
+                              P &policy, uint16_t &svcChan, uint32_t blockMask,
+                              bool transientBcast, int)
+    -> decltype(r.evaluateIdleUnbind(nowUS, winChan, baseIdle, policy, svcChan,
+                                     blockMask, transientBcast)) {
+    return r.evaluateIdleUnbind(nowUS, winChan, baseIdle, policy, svcChan,
+                                blockMask, transientBcast);
+}
+template <typename R, typename P>
+inline auto evalIdleUnbindExt(R &r, uint64_t nowUS, uint16_t winChan, bool baseIdle,
+                              P &policy, uint16_t &svcChan, uint32_t, bool, long)
     -> decltype(r.evaluateIdleUnbind(nowUS, winChan, baseIdle, policy, svcChan)) {
     return r.evaluateIdleUnbind(nowUS, winChan, baseIdle, policy, svcChan);
 }
 template <typename R, typename P>
-inline bool evalIdleUnbind(R &, uint64_t, uint16_t, bool, P &, uint16_t &, long) {
+inline bool evalIdleUnbindExt(R &, uint64_t, uint16_t, bool, P &, uint16_t &,
+                              uint32_t, bool, ...) {
     return false;
 }
 
@@ -120,10 +145,18 @@ template <typename R>
 inline uint64_t idleUnbindsOf(const R &r) { return Detail::idleUnbindsCount(r, 0); }
 template <typename R>
 inline uint64_t idleRebindsOf(const R &r) { return Detail::idleRebindsCount(r, 0); }
+template <typename R>
+inline uint32_t idleBlockMaskOf(const R &r) { return Detail::idleBlockMaskValue(r, 0); }
+template <typename R>
+inline uint64_t lightUnicastCooldownOf(const R &r, uint64_t nowUS) {
+    return Detail::lightUnicastCooldown(r, nowUS, 0);
+}
 template <typename R, typename P>
 inline bool evaluateIdleUnbindOn(R &r, uint64_t nowUS, uint16_t winChan, bool baseIdle,
-                                 P &policy, uint16_t &svcChan) {
-    return Detail::evalIdleUnbind(r, nowUS, winChan, baseIdle, policy, svcChan, 0);
+                                 P &policy, uint16_t &svcChan, uint32_t blockMask = 0U,
+                                 bool transientBcast = false) {
+    return Detail::evalIdleUnbindExt(r, nowUS, winChan, baseIdle, policy, svcChan,
+                                     blockMask, transientBcast, 0);
 }
 template <typename R>
 inline void setTxFlushedCallbackOn(R &r, void (*fn)(void *, uint64_t)) {

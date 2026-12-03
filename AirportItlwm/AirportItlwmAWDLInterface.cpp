@@ -3523,15 +3523,6 @@ void AirportItlwmAWDLInterface::tick()
             unsigned zeroSlots = 0;
             unsigned idleOrInfraSlots = 0;
             unsigned social5GSlots = 0;
-            bool hasActivePeer = false;
-            for (const auto &p : radio->awdlPeers.peers) {
-                if (p.occupied && (p.nativeCached ||
-                    (p.lastUnicastDataUS && now >= p.lastUnicastDataUS &&
-                     now - p.lastUnicastDataUS < 5000000ULL))) {
-                    hasActivePeer = true;
-                    break;
-                }
-            }
             bool hasUnicastOrBA = false;
             for (const auto &u : unicast)
                 if (u.state != UnicastRequest::Free) { hasUnicastOrBA = true; break; }
@@ -3567,6 +3558,17 @@ void AirportItlwmAWDLInterface::tick()
                 radio->awdlRadio.clearInfraRealtime();
             }
 #endif
+            const uint64_t unicastCooldownUS =
+                AirportAWDL::lightUnicastCooldownOf(radio->awdlRadio, now);
+            bool hasActivePeer = false;
+            for (const auto &p : radio->awdlPeers.peers) {
+                if (p.occupied && (p.nativeCached ||
+                    (p.lastUnicastDataUS && now >= p.lastUnicastDataUS &&
+                     now - p.lastUnicastDataUS < unicastCooldownUS))) {
+                    hasActivePeer = true;
+                    break;
+                }
+            }
             for (unsigned s = 0; s < 16; ++s) {
                 const uint16_t ch = sync.channels[s];
                 zeroSlots += ch == 0;
@@ -3575,11 +3577,21 @@ void AirportItlwmAWDLInterface::tick()
             }
             radio->awdlRadio.idleSingle5GSocial = social5GSlots < 2;
             const bool idleSchedule = infraAssociated ? (idleOrInfraSlots >= 8) : (zeroSlots >= 8);
-            const bool baseIdleCandidate = rxBAIdle && idleSchedule && !hasActivePeer &&
-                !hasUnicastOrBA && !pendingCount && !inFlightCount && !immediateBroadcast.size &&
-                !(llwActive && llwParamsEnabled);
+            uint32_t idleMask = 0U;
+            if (!rxBAIdle) idleMask |= RadioState::IdleBlockRXBA;
+            if (!idleSchedule) idleMask |= RadioState::IdleBlockSchedule;
+            if (hasActivePeer) idleMask |= RadioState::IdleBlockActivePeer;
+            if (hasUnicastOrBA) idleMask |= RadioState::IdleBlockUnicastOrBA;
+            if (pendingCount || inFlightCount) idleMask |= RadioState::IdleBlockTxQueue;
+            if (immediateBroadcast.size) idleMask |= RadioState::IdleBlockImmediateBroadcast;
+            if (llwActive && llwParamsEnabled) idleMask |= RadioState::IdleBlockLLW;
+            const bool hardBaseIdle =
+                (idleMask & ~uint32_t(RadioState::IdleBlockImmediateBroadcast)) == 0U;
+            const bool transientBroadcast = hardBaseIdle && immediateBroadcast.size != 0;
+            const bool baseIdleCandidate = hardBaseIdle && !immediateBroadcast.size;
             AirportAWDL::evaluateIdleUnbindOn(
-                radio->awdlRadio, now, window.channel, baseIdleCandidate, policy, serviceChannel);
+                radio->awdlRadio, now, window.channel, baseIdleCandidate, policy, serviceChannel,
+                idleMask, transientBroadcast);
             if (infraAssociated && !policy.unbindIdle && radio->awdlRadio.idleProbeEndUS > now) {
                 const uint64_t probeLogicalEndUS =
                     radio->awdlRadio.idleProbeEndUS + RadioState::InfraRealtimeProbeLeadUS;
@@ -4293,6 +4305,8 @@ void AirportItlwmAWDLInterface::tick()
             !AirportAWDL::idleUnboundOf(radio->awdlRadio));
         setProperty("RadioIdleUnbinds", AirportAWDL::idleUnbindsOf(radio->awdlRadio), 64);
         setProperty("RadioIdleRebinds", AirportAWDL::idleRebindsOf(radio->awdlRadio), 64);
+        setProperty("RadioIdleBlockMask",
+            uint64_t(AirportAWDL::idleBlockMaskOf(radio->awdlRadio)), 32);
         setProperty("InfraRealtimeActive", radio->awdlRadio.infraRealtimeActive);
         setProperty("RealtimeSessionMask",
             uint64_t(AirportAWDL::realtimeSessionMaskOf(radio->awdlRadio)), 32);

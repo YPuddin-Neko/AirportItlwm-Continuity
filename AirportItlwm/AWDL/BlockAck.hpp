@@ -118,11 +118,16 @@ struct BlockAckReply {
 
 struct BlockAckState {
     enum { FirstStation = 4, PeerCount = 4, TIDCount = 8, MaxSessions = 16 };
+    static constexpr uint64_t IdleRetireUS = 10000000ULL;
+    static constexpr uint64_t InfraRealtimeIdleRetireUS = 5000000ULL;
     struct Session {
         uint8_t baidPlusOne;
         BlockAckRequest request;
-        uint64_t cookie, endDeadlineUS;
+        uint64_t cookie, endDeadlineUS, lastDataUS;
         bool firmware, endQueued;
+        bool idleExpired(uint64_t now, uint64_t idleUS) const {
+            return lastDataUS != 0 && now >= lastDataUS && now - lastDataUS >= idleUS;
+        }
     };
     struct Peer {
         bool station;
