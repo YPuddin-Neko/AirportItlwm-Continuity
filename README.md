@@ -6,7 +6,7 @@
 [![Release](https://img.shields.io/github/v/release/YPuddin-Neko/AirportItlwm-Continuity?include_prereleases&label=Release)](https://github.com/YPuddin-Neko/AirportItlwm-Continuity/releases)
 
 专用于 **macOS Sequoia (`15.2` – `15.8.x`，Darwin `24.x`)** 的 Intel 无线与蓝牙连续互通驱动套件：
-- **Wi-Fi 主驱动**：`AirportItlwm_Sequoia.kext`（`2.5.4`）— 直接运行在原生 Sequoia `IO80211Family` V2 / WCL 与 `IOSkywalkFamily` 协议栈之上（无需 OCLP 旧版 Wi-Fi 降级补丁），实现完整的 **AWDL / 低延迟连续互通栈**，并修复单射频网卡吞吐断崖、缓冲膨胀、AirPlay 2 基础设施实时音频与组播发现抖动、Wi-Fi 开关重连及隐藏网络接入。
+- **Wi-Fi 主驱动**：`AirportItlwm_Sequoia.kext`（`2.5.5`）— 直接运行在原生 Sequoia `IO80211Family` V2 / WCL 与 `IOSkywalkFamily` 协议栈之上（无需 OCLP 旧版 Wi-Fi 降级补丁），实现完整的 **AWDL / 低延迟连续互通栈**，并修复单射频网卡吞吐断崖、缓冲膨胀、AirPlay 2 基础设施实时音频与组播发现抖动、Wi-Fi 开关重连及隐藏网络接入。
 - **蓝牙配套驱动**：`BlueToolFixup.kext`（`2.7.4`）+ `IntelBluetoothFirmware.kext`（`2.5.1`）— 补齐 Intel 蓝牙在 Sequoia 下的标准 HCI 扫描/广播一致性、Apple 同账号设备 BLE 私密随机地址（RPA / IRK）解析、音频时钟同步、`bluetoothd` 启动等待超时上限（`8s`）及 USB 中断队列防竞争补丁，保障隔空投送、随航、FaceTime 连续互通相机与接力的稳定握手。
 
 ---
@@ -38,7 +38,7 @@
 ### 2. 基础设施 Wi-Fi（`en1`）吞吐与低延迟保障
 - **消除单射频社交驻留导致的二秒掉速断崖**：将基础设施 `Station 0` 接收端 BlockAck 重排超时对齐上游 Linux `iwlwifi` 标准（`100 ms`），平滑跨越每秒 `16–64 ms` 的单射频 AWDL 社交驻留及常规二层重传，避免提前冲刷重排窗口引发乱序风暴与 TCP CUBIC 拥塞窗口腰斩（在 `Intel Wireless-AC 9560` 5 GHz `866.7 Mbps` 协商速率并存 AWDL 发现时，实测局域网持续下行达 `380–420 Mbps`）。
 - **原生 Skywalk `FQ_CODEL` 队列背压协同**：严格维持 `outputStart` 中的 `ifq_is_oactive` 流控背压，将驱动层 `if_snd` 深度收敛至 `256`（单轮批量出队上限 `64`），确保由 macOS 内核 `FQ_CODEL` 负责多流公平排队与毫秒级延迟控制，杜绝缓冲膨胀阻塞下行反向 TCP ACK。
-- **接收路径原地对齐、按需 DMA 同步、组播过滤与空闲 AWDL 射频解绑**：对单引用 `MBUF_EXT` 接收簇原地完成 `ETHER_ALIGN`（2 字节）偏移对齐，省去每包二次簇分配与整帧拷贝；在 `AIRPORT_VTD` 模式下按实际合并包长度同步 DMA 缓冲；在 `en1` 关联且 AWDL 无活跃对端/浏览窗口时自动解绑空闲 AWDL 副射频绑定（保留 5 GHz 社交短探活与毫秒级重绑，并在 `AC_VI` / `AC_VO` 实时流活跃时收紧解绑宽限、抑制非定向背景扫描与启用分片低延迟扫描窗口），同时将 `en1` `AC_VI` / `AC_VO` 接收 BlockAck 重排超时收敛至 `25 ms`、静默过滤 AWDL 监听引入的无关控制帧与异 BSS 保护管理帧计数，并将硬件组播过滤器固定为零初始化的 `pass_all`（含本机自环过滤）模式以保障 mDNS / Bonjour / AirPlay 2 组播发现稳定。
+- **接收路径原地对齐、按需 DMA 同步、组播过滤与空闲 AWDL 射频解绑**：对单引用 `MBUF_EXT` 接收簇原地完成 `ETHER_ALIGN`（2 字节）偏移对齐，省去每包二次簇分配与整帧拷贝；在 `AIRPORT_VTD` 模式下按实际合并包长度同步 DMA 缓冲；自动回收空闲 AWDL 收发 BlockAck 会话并在 `en1` 关联且 AWDL 无活跃对端/浏览窗口时解绑空闲 AWDL 副射频绑定（保留 5 GHz 社交短探活与毫秒级重绑，并在 `AC_VI` / `AC_VO` 实时流活跃时收紧空闲回收与解绑宽限、抑制非定向背景扫描与启用分片低延迟扫描窗口），同时将 `en1` `AC_VI` / `AC_VO` 接收 BlockAck 重排超时收敛至 `25 ms`、静默过滤 AWDL 监听引入的无关控制帧与异 BSS 保护管理帧计数，并将硬件组播过滤器固定为零初始化的 `pass_all`（含本机自环过滤）模式以保障 mDNS / Bonjour / AirPlay 2 组播发现稳定。
 
 ### 3. 隐藏 Wi-Fi（Hidden SSID）全频段接入支持
 - **定向扫描直通硬件**：解除 `WCL_SET_ROAM_LOCK` 与 `WCL_REAL_TIME_MODE` 对主机扫描请求的误拦截，确保“其他网络…”及已保存隐藏热点的定向 SSID 扫描始终执行真实空口探测。
@@ -63,7 +63,7 @@ flowchart TD
         BTD["bluetoothd (BLE Continuity / Handoff / Sidecar Handshake)"]
     end
 
-    subgraph WiFiKext["AirportItlwm_Sequoia.kext (2.5.4)"]
+    subgraph WiFiKext["AirportItlwm_Sequoia.kext (2.5.5)"]
         SKY["AirportItlwmSkywalkInterface (en1)"]
         AWDLIF["AirportItlwmAWDLInterface (awdl0 / LLW)"]
         SCHED["AWDL Single-RF Scheduler & ChanSeqExtTLV"]
@@ -107,8 +107,8 @@ flowchart TD
 
 ## OpenCore 安装步骤
 
-1. 从 [Releases](https://github.com/YPuddin-Neko/AirportItlwm-Continuity/releases) 下载最新 `v2.5.4` 驱动组件包：
-   - `AirportItlwm_Sequoia.kext`（`2.5.4`）
+1. 从 [Releases](https://github.com/YPuddin-Neko/AirportItlwm-Continuity/releases) 下载最新 `v2.5.5` 驱动组件包：
+   - `AirportItlwm_Sequoia.kext`（`2.5.5`）
    - `BlueToolFixup.kext`（`2.7.4`）
    - `IntelBluetoothFirmware.kext`（`2.5.1`）
 2. 将上述 Kext 放入 `EFI/OC/Kexts/`（确保 `Lilu.kext` 排在 `BlueToolFixup.kext` 之前），并在 `config.plist -> Kernel -> Add` 中按顺序配置：
@@ -142,7 +142,7 @@ python3 scripts/build-bluetooth.py firmware --configuration Release --jobs 4
 
 ### 运行测试套件
 
-仓库内置 85 套基于 AddressSanitizer / UndefinedBehaviorSanitizer 的隔离主机测试套件，覆盖 AWDL 同步与单射频调度、基础设施实时音频共存与组播过滤、LLW 重排窗口、WCL 开关重连与隐藏热点状态机、`ItlIwx` 收发路径以及蓝牙 HCI / IRK 地址解析逻辑：
+仓库内置 86 套基于 AddressSanitizer / UndefinedBehaviorSanitizer 的隔离主机测试套件，覆盖 AWDL 同步、空闲 BlockAck 回收与单射频调度、基础设施实时音频共存与组播过滤、LLW 重排窗口、WCL 开关重连与隐藏热点状态机、`ItlIwx` 收发路径以及蓝牙 HCI / IRK 地址解析逻辑：
 
 ```bash
 python3 scripts/run-tests.py --jobs 4
@@ -162,7 +162,7 @@ python3 scripts/run-tests.py --jobs 4
 ├── itl80211/                  # OpenBSD net80211 协议栈与 XNU mbuf 适配层
 ├── itlwm/                     # Intel iwlwifi 固件资源与 hal_iwx 硬件调度层
 ├── scripts/
-│   ├── build-sequoia.py       # AirportItlwm_Sequoia.kext (2.5.4) 构建脚本
+│   ├── build-sequoia.py       # AirportItlwm_Sequoia.kext (2.5.5) 构建脚本
 │   ├── build-bluetooth.py     # BlueToolFixup (2.7.4) & IntelBluetoothFirmware (2.5.1) 构建脚本
 │   ├── build-intel-privacy.py # 24H32 bluetoothd IRK/RPA 补丁镜像生成器
 │   └── run-tests.py           # 并行隔离单元测试运行器
@@ -174,9 +174,9 @@ python3 scripts/run-tests.py --jobs 4
 
 ## English Summary
 
-**AirportItlwm-Continuity (`v2.5.4`)** is a native Continuity Wi-Fi and Bluetooth kernel extension suite for **macOS Sequoia (`15.2` – `15.8.x`, Darwin `24.x`, `x86_64`; verified on `15.8.1 / 24H32`, macOS 26 Tahoe not supported)** without OCLP legacy Wi-Fi downgrades:
+**AirportItlwm-Continuity (`v2.5.5`)** is a native Continuity Wi-Fi and Bluetooth kernel extension suite for **macOS Sequoia (`15.2` – `15.8.x`, Darwin `24.x`, `x86_64`; verified on `15.8.1 / 24H32`, macOS 26 Tahoe not supported)** without OCLP legacy Wi-Fi downgrades:
 
-- **`AirportItlwm_Sequoia.kext` (`2.5.4`)**: Built on [OpenIntelWireless/itlwm](https://github.com/OpenIntelWireless/itlwm) and [laobamac/itlwm](https://github.com/laobamac/itlwm), adding native `awdl0` Continuity & low-latency media scheduling (AirDrop, Sidecar, Continuity Camera, Handoff), general idle AWDL single-PHY unbind with fast rebind and background-scan protection during infrastructure `AC_VI`/`AC_VO` real-time audio (AirPlay 2 / PTP), zero-initialized `pass_all` hardware multicast filtering for mDNS / Bonjour / AirPlay 2 discovery, `25 ms` `AC_VI`/`AC_VO` and `100 ms` `BE`/`BK` `Station 0` RX BA reorder aging, strict Skywalk `FQ_CODEL` backpressure, in-place `ETHER_ALIGN` decapsulation, fast Wi-Fi toggle reconnection (regulatory domain preservation, wide `chanspec` join hints, async `startWCLJoin`, and deferred BSD link-up), and full 2.4/5 GHz Hidden SSID join support.
+- **`AirportItlwm_Sequoia.kext` (`2.5.5`)**: Built on [OpenIntelWireless/itlwm](https://github.com/OpenIntelWireless/itlwm) and [laobamac/itlwm](https://github.com/laobamac/itlwm), adding native `awdl0` Continuity & low-latency media scheduling (AirDrop, Sidecar, Continuity Camera, Handoff), idle AWDL RX/TX BlockAck retirement and general idle AWDL single-PHY unbind with fast rebind and background-scan protection during infrastructure `AC_VI`/`AC_VO` real-time audio (AirPlay 2 / PTP), zero-initialized `pass_all` hardware multicast filtering for mDNS / Bonjour / AirPlay 2 discovery, `25 ms` `AC_VI`/`AC_VO` and `100 ms` `BE`/`BK` `Station 0` RX BA reorder aging, strict Skywalk `FQ_CODEL` backpressure, in-place `ETHER_ALIGN` decapsulation, fast Wi-Fi toggle reconnection (regulatory domain preservation, wide `chanspec` join hints, async `startWCLJoin`, and deferred BSD link-up), and full 2.4/5 GHz Hidden SSID join support.
 - **`BlueToolFixup.kext` (`2.7.4`) & `IntelBluetoothFirmware.kext` (`2.5.1`)**: Built on [acidanthera/BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM) and [OpenIntelWireless/IntelBluetoothFirmware](https://github.com/OpenIntelWireless/IntelBluetoothFirmware), adding unified Sequoia standard HCI scan/advertising/connection predicates, `24H32` `bluetoothd` per-process COW RPA/IRK address resolution across sleep/wake, an `8s` `IOKitWaitQuiet` startup wait cap, audio clock lookup fixes, and bounded USB HCI interrupt completion draining.
 
 ---
