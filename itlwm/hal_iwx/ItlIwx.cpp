@@ -3609,9 +3609,11 @@ void ItlIwx::
 iwx_free_sta_tx_queues(struct iwx_softc *sc)
 {
     sc->sc_tx_agg_tidmask = 0;
+    sc->sc_tx_agg_fallback_tidmask = 0;
     sc->ba_tx.start_tidmask = 0;
     sc->ba_tx.enable_tidmask = 0;
     sc->ba_tx.stop_tidmask = 0;
+    sc->ba_tx.fallback_tidmask = 0;
     for (size_t i = 0; i < ARRAY_SIZE(sc->sc_tid_data); i++) {
         const uint16_t qid = sc->sc_tid_data[i].qid;
         if (qid != IWX_INVALID_QUEUE && qid > unsigned(sc->first_data_qid) &&
@@ -4845,6 +4847,52 @@ iwx_ba_task(void *arg)
         if (sc->sc_flags & IWX_FLAG_SHUTDOWN || ic->ic_state != IEEE80211_S_RUN ||
             sc->ns_nstate != IEEE80211_S_RUN)
             break;
+        if (sc->ba_tx.fallback_tidmask & (1U << tid)) {
+            sc->ba_tx.fallback_tidmask &= ~(1U << tid);
+            sc->ba_tx.stop_tidmask &= ~(1U << tid);
+            sc->ba_tx.enable_tidmask &= ~(1U << tid);
+            sc->sc_tid_data[tid].agg_awaiting_resp = 0;
+            if (sc->sc_tx_agg_tidmask & (1U << tid)) {
+                that->iwx_sta_tx_agg(sc, ni, tid, false);
+                if (generation != sc->sc_generation) {
+                    splx(s);
+                    return;
+                }
+            }
+            that->iwx_flush_sta_tids(sc, IWX_STATION_ID, uint16_t(1U << tid));
+            if (generation != sc->sc_generation) {
+                splx(s);
+                return;
+            }
+            qid = sc->sc_tid_data[tid].qid;
+            if (qid != IWX_INVALID_QUEUE && qid > sc->first_data_qid &&
+                qid < int(ARRAY_SIZE(sc->txq)) && sc->txq[qid].ring_count) {
+                iwx_tx_ring_reset_marks(&sc->txq[qid]);
+                that->iwx_clear_oactive(sc, &sc->txq[qid]);
+            }
+            if (ni->ni_tx_ba[tid].ba_state != IEEE80211_BA_INIT)
+                ieee80211_delba_request(ic, ni, IEEE80211_REASON_TIMEOUT, 1, tid);
+            continue;
+        }
+        if (sc->ba_tx.stop_tidmask & (1U << tid)) {
+            sc->ba_tx.stop_tidmask &= ~(1U << tid);
+            if (sc->sc_tx_agg_tidmask & (1U << tid)) {
+                that->iwx_sta_tx_agg(sc, ni, tid, false);
+                if (generation != sc->sc_generation) {
+                    splx(s);
+                    return;
+                }
+            }
+            qid = sc->sc_tid_data[tid].qid;
+            if (qid != IWX_INVALID_QUEUE && qid > sc->first_data_qid &&
+                qid < int(ARRAY_SIZE(sc->txq)) && sc->txq[qid].ring_count) {
+                iwx_tx_ring_reset_marks(&sc->txq[qid]);
+                that->iwx_clear_oactive(sc, &sc->txq[qid]);
+            }
+        }
+        if (sc->sc_flags & IWX_FLAG_SHUTDOWN || ic->ic_state != IEEE80211_S_RUN ||
+            sc->ns_nstate != IEEE80211_S_RUN)
+            break;
         if (sc->ba_tx.start_tidmask & (1U << tid)) {
             sc->ba_tx.start_tidmask &= ~(1U << tid);
             ba = &ni->ni_tx_ba[tid];
@@ -4868,19 +4916,78 @@ iwx_ba_task(void *arg)
                     if (qid < 0)
                         err = -1;
                 }
+            } else if (sc->txq[qid].queued > 0) {
+                err = -1;
             }
             if (!err) {
                 ring = &sc->txq[qid];
-                ba->ba_winstart = IWX_AGG_SSN_TO_TXQ_IDX(ring->cur, ring->ring_count);
-                ba->ba_winend = (ba->ba_winstart + ba->ba_winsize - 1) & 0xfffU;
+                const uint16_t ssn = (uint16_t)(ring->cur & 0xfffU);
+                ba->ba_winstart = ssn;
+                ba->ba_winend = (ssn + ba->ba_winsize - 1) & 0xfffU;
                 ba->ba_timeout_val = 0;
-                sc->sc_tid_data[tid].agg_awaiting_resp = 0;
-                ieee80211_addba_resp_accept(ic, ni, tid);
-                XYLog("%s tx queue alloc succeed qid=%d ssn=%d\n", __FUNCTION__, qid, ba->ba_winstart);
-            } else {
+                if (sc->sc_tx_agg_fallback_tidmask & (1U << tid)) {
+                    iwx_tx_ring_reset_marks(ring);
+                    sc->sc_tid_data[tid].agg_awaiting_resp = 0;
+                    ieee80211_addba_resp_accept(ic, ni, tid);
+                    XYLog("%s tx queue singleton fallback qid=%d ssn=%d\n",
+                          __FUNCTION__, qid, ba->ba_winstart);
+                } else {
+                    sc->sc_tid_data[tid].agg_awaiting_resp = 1;
+                    timeout_add_sec(&ba->ba_to, 1);
+                    if (IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_BA,
+                                              IEEE80211_ACTION_ADDBA_REQ, tid) != 0) {
+                        timeout_del(&ba->ba_to);
+                        sc->sc_tid_data[tid].agg_awaiting_resp = 0;
+                        err = -1;
+                    }
+                }
+            }
+            if (err) {
                 sc->sc_tid_data[tid].agg_awaiting_resp = 0;
                 ieee80211_addba_resp_refuse(ic, ni, tid,
                                             IEEE80211_STATUS_UNSPECIFIED);
+            }
+        }
+        if (sc->sc_flags & IWX_FLAG_SHUTDOWN || ic->ic_state != IEEE80211_S_RUN ||
+            sc->ns_nstate != IEEE80211_S_RUN)
+            break;
+        if (sc->ba_tx.enable_tidmask & (1U << tid)) {
+            sc->ba_tx.enable_tidmask &= ~(1U << tid);
+            ba = &ni->ni_tx_ba[tid];
+            qid = sc->sc_tid_data[tid].qid;
+            if (ba->ba_state == IEEE80211_BA_REQUESTED &&
+                sc->sc_tid_data[tid].agg_awaiting_resp &&
+                !(sc->sc_tx_agg_fallback_tidmask & (1U << tid)) &&
+                qid != IWX_INVALID_QUEUE && qid > sc->first_data_qid &&
+                qid < int(ARRAY_SIZE(sc->txq)) && sc->txq[qid].ring_count) {
+                ring = &sc->txq[qid];
+                sc->sc_tid_data[tid].agg_awaiting_resp = 0;
+                iwx_tx_ring_set_ba_marks(ring, ba->ba_winsize);
+                err = that->iwx_sta_tx_agg(sc, ni, tid, true);
+                if (generation != sc->sc_generation) {
+                    splx(s);
+                    return;
+                }
+                if (err == 0 && ic->ic_state == IEEE80211_S_RUN &&
+                    sc->ns_nstate == IEEE80211_S_RUN &&
+                    ba->ba_state == IEEE80211_BA_REQUESTED) {
+                    struct timeval nowTv;
+                    getmicrouptime(&nowTv);
+                    sc->sc_tid_data[tid].agg_progress_us =
+                        uint64_t(nowTv.tv_sec) * 1000000ULL + uint64_t(nowTv.tv_usec);
+                    ba->ba_timeout_val = 0;
+                    ieee80211_addba_resp_accept(ic, ni, tid);
+                    XYLog("%s tx agg enabled tid=%d qid=%d ssn=%d win=%u hi=%u low=%u\n",
+                          __FUNCTION__, tid, qid, ba->ba_winstart, ba->ba_winsize,
+                          ring->hi_mark, ring->low_mark);
+                } else {
+                    iwx_tx_ring_reset_marks(ring);
+                    ieee80211_addba_resp_refuse(ic, ni, tid,
+                                                IEEE80211_STATUS_UNSPECIFIED);
+                    IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_BA,
+                                          IEEE80211_ACTION_DELBA,
+                                          IEEE80211_REASON_UNSPECIFIED << 16 | 1 << 8 | tid);
+                }
             }
         }
     }
@@ -4937,8 +5044,102 @@ iwx_ampdu_rx_stop(struct ieee80211com *ic, struct ieee80211_node *ni,
     that->iwx_add_task(sc, systq, &sc->ba_task);
 }
 
+void ItlIwx::
+iwx_tx_ring_set_ba_marks(struct iwx_tx_ring *ring, uint16_t ba_winsize)
+{
+    if (!ring || !ring->ring_count)
+        return;
+    uint32_t win = ba_winsize ? ba_winsize : IEEE80211_BA_MAX_WINSZ;
+    if (win > IEEE80211_BA_MAX_WINSZ)
+        win = IEEE80211_BA_MAX_WINSZ;
+    if (win >= ring->ring_count)
+        win = ring->ring_count - 1;
+    uint32_t hi = win > 8U ? win - 8U : (win > 1U ? win - 1U : 1U);
+    uint32_t low = win == 64U ? 40U : (hi * 3U) / 4U;
+    if (low >= hi && hi > 1U)
+        low = hi - 1U;
+    ring->hi_mark = hi;
+    ring->low_mark = low;
+}
+
+void ItlIwx::
+iwx_tx_ring_reset_marks(struct iwx_tx_ring *ring)
+{
+    if (!ring || !ring->ring_count)
+        return;
+    int low_mark = ring->ring_count / 4;
+    if (low_mark < 4)
+        low_mark = 4;
+    ring->low_mark = ring->ring_count - low_mark;
+    int high_mark = ring->ring_count / 8;
+    if (high_mark < 2)
+        high_mark = 2;
+    ring->hi_mark = ring->ring_count - high_mark;
+}
+
 int ItlIwx::
-iwx_ampdu_tx_start(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t tid)
+iwx_sta_tx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid, bool enable)
+{
+    if (tid >= IWX_MAX_TID_COUNT || !(sc->sc_flags & IWX_FLAG_STA_ACTIVE) || !ni)
+        return EINVAL;
+    struct iwx_node *in = (struct iwx_node *)ni;
+    const uint16_t nextMask = enable ?
+        uint16_t(sc->sc_tx_agg_tidmask | (1U << tid)) :
+        uint16_t(sc->sc_tx_agg_tidmask & ~(1U << tid));
+    struct iwx_add_sta_cmd cmd = {};
+    cmd.sta_id = IWX_STATION_ID;
+    cmd.mac_id_n_color = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
+    cmd.add_modify = IWX_STA_MODE_MODIFY;
+    cmd.modify_mask = IWX_STA_MODIFY_TID_DISABLE_TX;
+    cmd.tid_disable_tx = htole16(uint16_t(0xffffU & ~nextMask));
+    uint32_t status = IWX_ADD_STA_SUCCESS;
+    int generation = sc->sc_generation;
+    int err = iwx_send_cmd_pdu_status(sc, IWX_ADD_STA, sizeof(cmd), &cmd, &status);
+    if (generation != sc->sc_generation)
+        return ENXIO;
+    if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS)
+        return err ? err : EIO;
+    sc->sc_tx_agg_tidmask = nextMask;
+    return 0;
+}
+
+void ItlIwx::
+iwx_check_tx_ba_stalls(struct iwx_softc *sc, uint64_t nowUS)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) || ic->ic_state != IEEE80211_S_RUN ||
+        sc->ns_nstate != IEEE80211_S_RUN || !sc->sc_tx_agg_tidmask)
+        return;
+    bool scheduled = false;
+    for (int tid = 0; tid < IWX_MAX_TID_COUNT; tid++) {
+        if (!(sc->sc_tx_agg_tidmask & (1U << tid)))
+            continue;
+        const int qid = sc->sc_tid_data[tid].qid;
+        if (qid == IWX_INVALID_QUEUE || qid <= sc->first_data_qid ||
+            qid >= int(ARRAY_SIZE(sc->txq)) || !sc->txq[qid].ring_count)
+            continue;
+        if (!sc->txq[qid].queued)
+            continue;
+        const uint64_t lastUS = sc->sc_tid_data[tid].agg_progress_us;
+        if (!lastUS) {
+            sc->sc_tid_data[tid].agg_progress_us = nowUS;
+            continue;
+        }
+        if (nowUS >= lastUS && (nowUS - lastUS) >= 1500000ULL) {
+            XYLog("%s: Station 0 TX BA stall on tid=%d qid=%d queued=%d; falling back to singleton\n",
+                  __FUNCTION__, tid, qid, sc->txq[qid].queued);
+            sc->sc_tx_agg_fallback_tidmask |= uint16_t(1U << tid);
+            sc->sc_tx_agg_stall_fallbacks++;
+            sc->ba_tx.fallback_tidmask |= (1U << tid);
+            scheduled = true;
+        }
+    }
+    if (scheduled)
+        iwx_add_task(sc, systq, &sc->ba_task);
+}
+
+int ItlIwx::
+iwx_ampdu_tx_prepare(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t tid)
 {
     struct ieee80211_tx_ba *ba = &ni->ni_tx_ba[tid];
     struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
@@ -4957,9 +5158,37 @@ iwx_ampdu_tx_start(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t t
         return EBUSY;
     }
 
+    sc->ba_tx.enable_tidmask &= ~(1U << tid);
     sc->ba_tx.start_tidmask |= (1U << tid);
     that->iwx_add_task(sc, systq, &sc->ba_task);
     return EBUSY;
+}
+
+int ItlIwx::
+iwx_ampdu_tx_start(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t tid)
+{
+    struct ieee80211_tx_ba *ba = &ni->ni_tx_ba[tid];
+    struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+
+    XYLog("%s tid=%d ssn=%d\n", __FUNCTION__, tid, ba->ba_winstart);
+
+    if (tid >= IWX_MAX_TID_COUNT || ic->ic_state != IEEE80211_S_RUN ||
+        (sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
+        XYLog("%s tx agg refused. tid=%d\n", __FUNCTION__, tid);
+        return ENOSPC;
+    }
+
+    if (ba->ba_state == IEEE80211_BA_REQUESTED &&
+        sc->sc_tid_data[tid].agg_awaiting_resp &&
+        sc->sc_tid_data[tid].qid != IWX_INVALID_QUEUE) {
+        sc->ba_tx.stop_tidmask &= ~(1U << tid);
+        sc->ba_tx.enable_tidmask |= (1U << tid);
+        that->iwx_add_task(sc, systq, &sc->ba_task);
+        return EBUSY;
+    }
+
+    return iwx_ampdu_tx_prepare(ic, ni, tid);
 }
 
 void ItlIwx::
@@ -4967,6 +5196,7 @@ iwx_ampdu_tx_stop(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t ti
 {
     struct ieee80211_tx_ba *ba = &ni->ni_tx_ba[tid];
     struct iwx_softc *sc = (struct iwx_softc *)IC2IFP(ic)->if_softc;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
 
     XYLog("%s tid=%d\n", __FUNCTION__, tid);
 
@@ -4976,10 +5206,16 @@ iwx_ampdu_tx_stop(struct ieee80211com *ic, struct ieee80211_node *ni, uint8_t ti
     sc->sc_tid_data[tid].agg_awaiting_resp = 0;
     sc->ba_tx.start_tidmask &= ~(1U << tid);
     sc->ba_tx.enable_tidmask &= ~(1U << tid);
-    sc->ba_tx.stop_tidmask &= ~(1U << tid);
 
     if (ba->ba_state == IEEE80211_BA_AGREED && ic->ic_stats.is_ht_tx_ba_agreements > 0)
         ic->ic_stats.is_ht_tx_ba_agreements--;
+
+    if ((sc->sc_tx_agg_tidmask & (1U << tid)) != 0 &&
+        ic->ic_state == IEEE80211_S_RUN &&
+        !(sc->sc_flags & IWX_FLAG_SHUTDOWN)) {
+        sc->ba_tx.stop_tidmask |= (1U << tid);
+        that->iwx_add_task(sc, systq, &sc->ba_task);
+    }
 }
 
 static void iwx_flip_hw_address(uint32_t mac_addr0, uint32_t mac_addr1, uint8_t *dest)
@@ -6969,6 +7205,16 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
 
         const int end = IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_tfd->tfd_index), ring->ring_count);
         if (!itlTxCompletionValid(ring->tail, ring->queued, end, ring->ring_count)) continue;
+#ifdef AIRPORT_HAVE_STA0_TX_AGG
+        if (end != ring->tail) {
+            struct timeval progressTv;
+            getmicrouptime(&progressTv);
+            const uint64_t progressUS =
+                uint64_t(progressTv.tv_sec) * 1000000ULL + uint64_t(progressTv.tv_usec);
+            if (ba_tfd->tid < IWX_MAX_TID_COUNT && sc->sc_tid_data[ba_tfd->tid].qid == qid)
+                sc->sc_tid_data[ba_tfd->tid].agg_progress_us = progressUS;
+        }
+#endif
         for (int at = ring->tail; at != end; at = (at + 1) % ring->ring_count)
             iwx_bt_coex_complete_tx(sc, &ring->data[at], true);
         iwx_ampdu_txq_advance(sc, ring, end);
@@ -7128,6 +7374,14 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
                     at != ring->tail || status == IWX_TX_STATUS_SUCCESS);
             txd = &ring->data[ring->tail];
             iwx_rx_tx_cmd_single(sc, pkt, txd);
+#ifdef AIRPORT_HAVE_STA0_TX_AGG
+            if (tid < IWX_MAX_TID_COUNT && sc->sc_tid_data[tid].qid == qid) {
+                struct timeval progressTv;
+                getmicrouptime(&progressTv);
+                sc->sc_tid_data[tid].agg_progress_us =
+                    uint64_t(progressTv.tv_sec) * 1000000ULL + uint64_t(progressTv.tv_usec);
+            }
+#endif
         }
         DPRINTFN(3, ("%s tid=%d ssn=%d idx=%d\n", __FUNCTION__, tid, ssn, idx));
         iwx_ampdu_txq_advance(sc, ring, idx);
@@ -8154,6 +8408,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int ra
     }
 #endif
     
+    bool hwCcmp = false;
     if (wh->i_fc[1] & IEEE80211_FC1_PROTECTED) {
         k = ieee80211_get_txkey(ic, wh, ni);
         if (k->k_cipher != IEEE80211_CIPHER_CCMP) {
@@ -8164,6 +8419,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int ra
             flags |= htole32(IWX_TX_FLAGS_ENCRYPT_DIS);
         } else {
             k->k_tsc++;
+            hwCcmp = true;
             /* Hardware increments PN internally and adds IV. */
         }
     } else
@@ -8369,7 +8625,8 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int ra
     data->awdlToken = rawQueue >= 0 ? awdlToken : 0;
     data->coexToken = rawQueue < 0 ? coexToken : 0;
     if (data->coexToken) data->flags |= IWX_TXDATA_FLAG_COEX;
-    iwx_tx_update_byte_tbl(sc, ring, idx, totlen, num_tbs);
+    const uint16_t byteCount = rawQueue < 0 ? uint16_t(totlen + (hwCcmp ? 16U : 0U) + 4U) : uint16_t(totlen);
+    iwx_tx_update_byte_tbl(sc, ring, idx, byteCount, num_tbs);
 #if defined(AIRPORT_WCL) && DEBUG
     if (rawQueue >= 0 && rawQueue == awdlRadio.queue && awdlBroadcastReports.broadcast(*ring, idx))
         ++awdlBroadcastReports.submitted;
@@ -8380,10 +8637,22 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int ra
     IWX_WRITE(sc, IWX_HBUS_TARG_WRPTR, ring->qid << 16 | ring->cur);
     
     /* Mark TX ring as full if we reach a certain threshold. */
+    const bool wasEmpty = ring->queued == 0;
     if (++ring->queued > ring->hi_mark && rawQueue < 0) {
 //        XYLog("%s sc->qfullmsk is FULL qid=%d ring->cur=%d ring->queued=%d\n", __FUNCTION__, ring->qid, ring->cur, ring->queued);
         sc->qfullmsk.set(ring->qid);
     }
+#ifdef AIRPORT_HAVE_STA0_TX_AGG
+    if (wasEmpty && rawQueue < 0 && tid < IWX_MAX_TID_COUNT &&
+        (sc->sc_tx_agg_tidmask & (1U << tid)) && sc->sc_tid_data[tid].qid == ring->qid) {
+        struct timeval submitTv;
+        getmicrouptime(&submitTv);
+        sc->sc_tid_data[tid].agg_progress_us =
+            uint64_t(submitTv.tv_sec) * 1000000ULL + uint64_t(submitTv.tv_usec);
+    }
+#else
+    (void)wasEmpty;
+#endif
     
 #ifdef AIRPORT_WCL
     if (rawQueue < 0 && type == IEEE80211_FC0_TYPE_DATA && !(subtype & IEEE80211_FC0_SUBTYPE_NODATA))
@@ -8762,6 +9031,7 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
     = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
     if (!update) {
         sc->sc_tx_agg_tidmask = 0;
+        sc->sc_tx_agg_fallback_tidmask = 0;
         if (ic->ic_opmode == IEEE80211_M_MONITOR)
             IEEE80211_ADDR_COPY(&add_sta_cmd.addr,
                                 etheranyaddr);
@@ -8772,7 +9042,7 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
     add_sta_cmd.add_modify = update ? 1 : 0;
     add_sta_cmd.station_flags_msk
     |= htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK);
-    add_sta_cmd.tid_disable_tx = htole16(0xffffU);
+    add_sta_cmd.tid_disable_tx = htole16(update ? uint16_t(0xffffU & ~sc->sc_tx_agg_tidmask) : 0xffffU);
         
     if ((in->in_ni.ni_flags & IEEE80211_NODE_HT) ||
         (in->in_ni.ni_flags & IEEE80211_NODE_VHT) ||
@@ -11535,12 +11805,23 @@ iwx_run_stop(struct iwx_softc *sc)
             return err;
     }
     
+    for (i = 0; i < IWX_MAX_TID_COUNT; i++) {
+        if (sc->sc_tx_agg_tidmask & (1U << i)) {
+            err = iwx_sta_tx_agg(sc, &in->in_ni, i, false);
+            if (err == ENXIO)
+                return err;
+        }
+    }
     sc->sc_tx_agg_tidmask = 0;
+    sc->sc_tx_agg_fallback_tidmask = 0;
     sc->ba_tx.start_tidmask = 0;
     sc->ba_tx.enable_tidmask = 0;
     sc->ba_tx.stop_tidmask = 0;
-    for (i = 0; i < ARRAY_SIZE(sc->sc_tid_data); i++)
+    sc->ba_tx.fallback_tidmask = 0;
+    for (i = 0; i < ARRAY_SIZE(sc->sc_tid_data); i++) {
         sc->sc_tid_data[i].agg_awaiting_resp = 0;
+        sc->sc_tid_data[i].agg_progress_us = 0;
+    }
 
     err = iwx_sf_config(sc, IWX_SF_INIT_OFF);
     if (err)
@@ -12894,8 +13175,12 @@ iwx_stop(struct _ifnet *ifp)
     sc->sc_rx_ba_sessions = 0;
     sc->ba_rx.start_tidmask = 0;
     sc->ba_rx.stop_tidmask = 0;
+    sc->sc_tx_agg_tidmask = 0;
+    sc->sc_tx_agg_fallback_tidmask = 0;
     sc->ba_tx.start_tidmask = 0;
+    sc->ba_tx.enable_tidmask = 0;
     sc->ba_tx.stop_tidmask = 0;
+    sc->ba_tx.fallback_tidmask = 0;
     
     sc->sc_newstate(ic, IEEE80211_S_INIT, -1);
     sc->ns_nstate = IEEE80211_S_INIT;
@@ -12944,6 +13229,23 @@ iwx_watchdog(struct _ifnet *ifp)
             return;
         }
         ifp->if_timer = 1;
+    }
+
+    if (sc->sc_tx_agg_tidmask) {
+        struct timeval nowTv;
+        getmicrouptime(&nowTv);
+        const uint64_t nowUS = uint64_t(nowTv.tv_sec) * 1000000ULL + uint64_t(nowTv.tv_usec);
+        that->iwx_check_tx_ba_stalls(sc, nowUS);
+        for (int tid = 0; tid < IWX_MAX_TID_COUNT; tid++) {
+            if (!(sc->sc_tx_agg_tidmask & (1U << tid)))
+                continue;
+            const int qid = sc->sc_tid_data[tid].qid;
+            if (qid != IWX_INVALID_QUEUE && qid > sc->first_data_qid &&
+                qid < int(ARRAY_SIZE(sc->txq)) && sc->txq[qid].queued > 0) {
+                ifp->if_timer = 1;
+                break;
+            }
+        }
     }
 
     ieee80211_watchdog(ifp);
@@ -15626,7 +15928,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     ic->ic_txbfcaps = 0;
     ic->ic_aselcaps = 0;
     ic->ic_ampdu_params = (IEEE80211_AMPDU_PARAM_SS_4 | 0x3 /* 64k */);
-    ic->ic_caps |= (IEEE80211_C_QOS | IEEE80211_C_TX_AMPDU_SETUP_IN_HW | IEEE80211_C_TX_AMPDU);
+    ic->ic_caps |= (IEEE80211_C_QOS | IEEE80211_C_TX_AMPDU);
     ic->ic_caps |= IEEE80211_C_SUPPORTS_VHT_EXT_NSS_BW;
     
     ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
@@ -15689,6 +15991,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     ic->ic_updatedtim = iwx_updatedtim;
     ic->ic_ampdu_rx_start = iwx_ampdu_rx_start;
     ic->ic_ampdu_rx_stop = iwx_ampdu_rx_stop;
+    ic->ic_ampdu_tx_prepare = iwx_ampdu_tx_prepare;
     ic->ic_ampdu_tx_start = iwx_ampdu_tx_start;
     ic->ic_ampdu_tx_stop = iwx_ampdu_tx_stop;
     ic->ic_update_chw = iwx_update_chw;

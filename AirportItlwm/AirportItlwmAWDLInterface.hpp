@@ -10,6 +10,7 @@
 #include "AWDL/BlockAck.hpp"
 #include "AWDL/ServiceMerge.hpp"
 #include "AWDL/LLWFlow.hpp"
+#include "WCL/WCL.hpp"
 #include <IOKit/IOTimerEventSource.h>
 class ItlIwx;
 class AirportItlwmEthernetInterface;
@@ -91,6 +92,9 @@ public:
     void tick();
     bool continuityMediaActive() const;
     void notifyInfrastructureReady();
+    bool isAWDLCountrySyncReady() const { return requested && running && !stopping; }
+    void noteAWDLCountryNotified(const char *cc);
+    void noteAWDLDriverReset();
     IOReturn getSSID(apple80211_ssid_data*) override;
     IOReturn getCHANNEL(apple80211_channel_data*) override;
     IOReturn getBSSID(apple80211_bssid_data*) override;
@@ -231,6 +235,7 @@ private:
     IOReturn updatePeerCache(const apple80211_peer_cache_control &);
     void updateAvailability();
     void regulatoryMapChanged();
+    void maybeResyncAWDLCountry(bool worldFallbackSchedule);
     IOReturn queueUnicast(const apple80211_awdl_oob_request &);
     IOReturn configureBroadcast(const apple80211_awdl_oob_request &, bool);
     bool broadcastDue(uint64_t) const;
@@ -285,6 +290,7 @@ private:
     bool infrastructurePaused;
     bool sequenceConfigured;
     bool regulatoryPlanBlocked, regulatoryStopRequired, regulatoryResumePending;
+    AirportWCL::AWDLCountrySyncTracker countrySync;
     bool nativeSequenceValid;
     apple80211_awdl_sync_channel_sequence nativeSequence;
     uint32_t secondaryMasterChannel;

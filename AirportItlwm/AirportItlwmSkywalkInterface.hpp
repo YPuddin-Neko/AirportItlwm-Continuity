@@ -450,12 +450,14 @@ public:
     void handleWCLLink(bool);
     void completeWCLScan();
     void abortScanForContinuityMedia();
+    void requestAWDLCountryResync();
 #if __IO80211_TARGET == __MAC_15_2
     IOReturn reportDetailedLinkStatus(if_link_status const *) override;
     void syncInfraDataBandwidths();
 #endif
 #else
     void abortScanForContinuityMedia() {}
+    void requestAWDLCountryResync() {}
 #endif
 #ifdef AIRPORT_WCL
 private:
@@ -465,7 +467,7 @@ private:
     static IOReturn wclCountryUpdateGated(OSObject *, void *, void *, void *, void *);
     static IOReturn stopWCLGated(OSObject *, void *, void *, void *, void *);
     static IOReturn updateWCLLinkQualityGated(OSObject *, void *, void *, void *, void *);
-    void deferWCLCountryUpdate(bool = false);
+    void deferWCLCountryUpdate(bool = false, bool = false);
     void updateWCLLinkQuality(bool = false);
     static void wclJoinTimeout(OSObject *, IOTimerEventSource *);
     IOReturn beginWCLScan(apple80211ScanRequest *);

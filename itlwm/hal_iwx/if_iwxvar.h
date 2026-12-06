@@ -475,6 +475,7 @@ struct iwx_tid_data {
     uint16_t ssn;
     uint16_t next_ssn;
     uint8_t agg_awaiting_resp;
+    uint64_t agg_progress_us;
 };
 
 #define    INFSLP    UINT64_MAX
@@ -605,6 +606,7 @@ struct iwx_ba_task_data {
     uint32_t        start_tidmask;
     uint32_t        enable_tidmask;
     uint32_t        stop_tidmask;
+    uint32_t        fallback_tidmask;
 };
 
 struct iwx_softc {
@@ -628,6 +630,8 @@ struct iwx_softc {
     
     struct iwx_tid_data sc_tid_data[IWX_MAX_TID_COUNT + 1];//per tid data + mgmt. Look at %iwx_tid_data.
     uint16_t sc_tx_agg_tidmask;
+    uint16_t sc_tx_agg_fallback_tidmask;
+    uint32_t sc_tx_agg_stall_fallbacks;
 
     /* Task for ERP/HT prot/slot-time/EDCA updates. */
     struct task        mac_ctxt_task;

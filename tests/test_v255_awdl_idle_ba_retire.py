@@ -269,9 +269,10 @@ int main() {
         nowUS += 20000000ULL;
         d.awdlPeers.peers[0].lastSeenUS = nowUS;
 
-        // (a) queued TX frames
+        // (a) queued TX frames (non-stalled recent progress still blocks idle retire)
         d.com.txq[tx.queue].queued = 1;
         tx.paused = true;
+        tx.lastProgressUS = nowUS;
         d.serviceAWDLTXBlockAck();
         assert(tx.phase == TXBlockAckQueue::Agreed);
         d.com.txq[tx.queue].queued = 0;

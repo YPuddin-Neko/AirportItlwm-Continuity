@@ -86,10 +86,14 @@ void ieee80211_setup_node(struct ieee80211com *, struct ieee80211_node *,
 struct ieee80211_node *ieee80211_alloc_node_helper(struct ieee80211com *);
 void ieee80211_node_switch_bss(struct ieee80211com *, struct ieee80211_node *);
 void ieee80211_node_addba_request(struct ieee80211_node *, int);
-void ieee80211_node_addba_request_ac_be_to(void *);
-void ieee80211_node_addba_request_ac_bk_to(void *);
-void ieee80211_node_addba_request_ac_vi_to(void *);
-void ieee80211_node_addba_request_ac_vo_to(void *);
+void ieee80211_node_addba_request_tid0_to(void *);
+void ieee80211_node_addba_request_tid1_to(void *);
+void ieee80211_node_addba_request_tid2_to(void *);
+void ieee80211_node_addba_request_tid3_to(void *);
+void ieee80211_node_addba_request_tid4_to(void *);
+void ieee80211_node_addba_request_tid5_to(void *);
+void ieee80211_node_addba_request_tid6_to(void *);
+void ieee80211_node_addba_request_tid7_to(void *);
 void ieee80211_needs_auth(struct ieee80211com *, struct ieee80211_node *);
 #ifndef IEEE80211_STA_ONLY
 void ieee80211_node_join_ht(struct ieee80211com *, struct ieee80211_node *);
@@ -1763,19 +1767,19 @@ ieee80211_node_set_timeouts(struct ieee80211_node *ni)
 {
     int i;
     
-    memset(ni->ni_addba_req_to, 0, sizeof(ni->ni_addba_req_to) * nitems(ni->ni_addba_req_to));
+    memset(ni->ni_addba_req_to, 0, sizeof(ni->ni_addba_req_to));
 #ifndef IEEE80211_STA_ONLY
     timeout_set(&ni->ni_eapol_to, ieee80211_eapol_timeout, ni);
     timeout_set(&ni->ni_sa_query_to, ieee80211_sa_query_timeout, ni);
 #endif
-    timeout_set(&ni->ni_addba_req_to[EDCA_AC_BE],
-                ieee80211_node_addba_request_ac_be_to, ni);
-    timeout_set(&ni->ni_addba_req_to[EDCA_AC_BK],
-                ieee80211_node_addba_request_ac_bk_to, ni);
-    timeout_set(&ni->ni_addba_req_to[EDCA_AC_VI],
-                ieee80211_node_addba_request_ac_vi_to, ni);
-    timeout_set(&ni->ni_addba_req_to[EDCA_AC_VO],
-                ieee80211_node_addba_request_ac_vo_to, ni);
+    timeout_set(&ni->ni_addba_req_to[0], ieee80211_node_addba_request_tid0_to, ni);
+    timeout_set(&ni->ni_addba_req_to[1], ieee80211_node_addba_request_tid1_to, ni);
+    timeout_set(&ni->ni_addba_req_to[2], ieee80211_node_addba_request_tid2_to, ni);
+    timeout_set(&ni->ni_addba_req_to[3], ieee80211_node_addba_request_tid3_to, ni);
+    timeout_set(&ni->ni_addba_req_to[4], ieee80211_node_addba_request_tid4_to, ni);
+    timeout_set(&ni->ni_addba_req_to[5], ieee80211_node_addba_request_tid5_to, ni);
+    timeout_set(&ni->ni_addba_req_to[6], ieee80211_node_addba_request_tid6_to, ni);
+    timeout_set(&ni->ni_addba_req_to[7], ieee80211_node_addba_request_tid7_to, ni);
     for (i = 0; i < nitems(ni->ni_addba_req_intval); i++)
         ni->ni_addba_req_intval[i] = 1;
 }
@@ -2067,10 +2071,8 @@ ieee80211_ba_del(struct ieee80211_node *ni)
         }
     }
     
-    timeout_del(&ni->ni_addba_req_to[EDCA_AC_BE]);
-    timeout_del(&ni->ni_addba_req_to[EDCA_AC_BK]);
-    timeout_del(&ni->ni_addba_req_to[EDCA_AC_VI]);
-    timeout_del(&ni->ni_addba_req_to[EDCA_AC_VO]);
+    for (tid = 0; tid < 8; tid++)
+        timeout_del(&ni->ni_addba_req_to[tid]);
 }
 
 void ieee80211_ba_free(struct ieee80211_node *ni)
@@ -2088,10 +2090,8 @@ void ieee80211_ba_free(struct ieee80211_node *ni)
         timeout_free(&ba->ba_to);
     }
     
-    timeout_free(&ni->ni_addba_req_to[EDCA_AC_BE]);
-    timeout_free(&ni->ni_addba_req_to[EDCA_AC_BK]);
-    timeout_free(&ni->ni_addba_req_to[EDCA_AC_VI]);
-    timeout_free(&ni->ni_addba_req_to[EDCA_AC_VO]);
+    for (tid = 0; tid < 8; tid++)
+        timeout_free(&ni->ni_addba_req_to[tid]);
 }
 
 void
@@ -2904,6 +2904,8 @@ ieee80211_setup_rates(struct ieee80211com *ic, struct ieee80211_node *ni,
 void
 ieee80211_node_trigger_addba_req(struct ieee80211_node *ni, int tid)
 {
+    if (tid < 0 || tid >= 8)
+        return;
     if (ni->ni_tx_ba[tid].ba_state == IEEE80211_BA_INIT &&
         !timeout_pending(&ni->ni_addba_req_to[tid])) {
         if (ni->ni_addba_req_intval[tid] <= 1)
@@ -2923,33 +2925,14 @@ ieee80211_node_addba_request(struct ieee80211_node *ni, int tid)
     ieee80211_addba_request(ic, ni, ssn, tid);
 }
 
-void
-ieee80211_node_addba_request_ac_be_to(void *arg)
-{
-    struct ieee80211_node *ni = (struct ieee80211_node *)arg;
-    ieee80211_node_addba_request(ni, EDCA_AC_BE);
-}
-
-void
-ieee80211_node_addba_request_ac_bk_to(void *arg)
-{
-    struct ieee80211_node *ni = (struct ieee80211_node *)arg;
-    ieee80211_node_addba_request(ni, EDCA_AC_BK);
-}
-
-void
-ieee80211_node_addba_request_ac_vi_to(void *arg)
-{
-    struct ieee80211_node *ni = (struct ieee80211_node *)arg;
-    ieee80211_node_addba_request(ni, EDCA_AC_VI);
-}
-
-void
-ieee80211_node_addba_request_ac_vo_to(void *arg)
-{
-    struct ieee80211_node *ni = (struct ieee80211_node *)arg;
-    ieee80211_node_addba_request(ni, EDCA_AC_VO);
-}
+void ieee80211_node_addba_request_tid0_to(void *arg) { ieee80211_node_addba_request((struct ieee80211_node *)arg, 0); }
+void ieee80211_node_addba_request_tid1_to(void *arg) { ieee80211_node_addba_request((struct ieee80211_node *)arg, 1); }
+void ieee80211_node_addba_request_tid2_to(void *arg) { ieee80211_node_addba_request((struct ieee80211_node *)arg, 2); }
+void ieee80211_node_addba_request_tid3_to(void *arg) { ieee80211_node_addba_request((struct ieee80211_node *)arg, 3); }
+void ieee80211_node_addba_request_tid4_to(void *arg) { ieee80211_node_addba_request((struct ieee80211_node *)arg, 4); }
+void ieee80211_node_addba_request_tid5_to(void *arg) { ieee80211_node_addba_request((struct ieee80211_node *)arg, 5); }
+void ieee80211_node_addba_request_tid6_to(void *arg) { ieee80211_node_addba_request((struct ieee80211_node *)arg, 6); }
+void ieee80211_node_addba_request_tid7_to(void *arg) { ieee80211_node_addba_request((struct ieee80211_node *)arg, 7); }
 
 #ifndef IEEE80211_STA_ONLY
 /*

@@ -1095,6 +1095,17 @@ ieee80211_addba_request(struct ieee80211com *ic, struct ieee80211_node *ni,
         return err; /* The device will send an ADDBA frame. */
     }
 
+    if (ic->ic_ampdu_tx_prepare != NULL) {
+        int err = ic->ic_ampdu_tx_prepare(ic, ni, tid);
+        if (err && err != EBUSY) {
+            ieee80211_addba_resp_refuse(ic, ni, tid,
+                                        IEEE80211_STATUS_UNSPECIFIED);
+            return err;
+        }
+        if (err == EBUSY)
+            return err;
+    }
+
     timeout_add_sec(&ba->ba_to, 1);    /* dot11ADDBAResponseTimeout */
     IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_BA,
                           IEEE80211_ACTION_ADDBA_REQ, tid);

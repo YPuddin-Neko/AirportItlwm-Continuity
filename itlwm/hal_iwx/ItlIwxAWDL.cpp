@@ -689,6 +689,22 @@ int ItlIwx::serviceAWDLListener(uint16_t channel, uint64_t windowEndUS, RadioSta
         if (error) goto fail;
         if (!wanted()) { error = ECANCELED; goto fail; }
         awdlRadio.channel = channel;
+#ifdef AIRPORT_HAVE_AWDL_LOCAL_5GHZ
+        if (savedChannel && channel > 14) {
+            const uint64_t seenNow = awdlRadioNow();
+            unsigned slot = 0;
+            uint64_t oldest = UINT64_MAX;
+            for (unsigned i = 0; i < 4; ++i) {
+                if (awdlLocal5GHz[i].channel == channel) { slot = i; break; }
+                if (!awdlLocal5GHz[i].channel || awdlLocal5GHz[i].seenUS < oldest) {
+                    oldest = awdlLocal5GHz[i].seenUS;
+                    slot = i;
+                }
+            }
+            awdlLocal5GHz[slot].channel = channel;
+            awdlLocal5GHz[slot].seenUS = seenNow;
+        }
+#endif
         if (savedChannel && channel <= 14) awdlRadio.lastWideSocialVisitUS = awdlRadioNow();
         if (tuneWidth > previousWidth) {
             error = configureAWDLPeerWidth();
@@ -999,6 +1015,9 @@ int ItlIwx::stopAWDLRadio()
 #if DEBUG
     awdlCompareEndUS = awdlCompareArmSubmitted[0] = awdlCompareArmSubmitted[1] = awdlCompareBTOverrides = 0;
 #endif
+#ifdef AIRPORT_HAVE_AWDL_LOCAL_5GHZ
+    memset(awdlLocal5GHz, 0, sizeof(awdlLocal5GHz));
+#endif
     if (awdlRadio.changing) {
         if (awdlRadio.listener) awdlRadio.stopPending = true;
         return EBUSY;
@@ -1068,6 +1087,9 @@ void ItlIwx::resetAWDLRadio()
     awdlReceiveFilterCleanupResult = kIOReturnSuccess;
 #endif
     awdlRadio.ready = awdlRadio.changing = awdlRadio.fault = awdlRadio.stopPending = false;
+#ifdef AIRPORT_HAVE_AWDL_LOCAL_5GHZ
+    memset(awdlLocal5GHz, 0, sizeof(awdlLocal5GHz));
+#endif
     awdlRadio.cleanupError = 0;
     awdlRadio.mac = awdlRadio.binding = awdlRadio.station = awdlRadio.awake = false;
     awdlRadio.queue = IWX_INVALID_QUEUE;
@@ -1460,6 +1482,8 @@ void ItlIwx::serviceAWDLTXBlockAck()
         return current->in_phyctxt == phy && phy->channel == channel &&
             IWX_FW_CMD_ID_AND_COLOR(current->in_id, current->in_color) == mac &&
             ((owner.phase == TXBlockAckQueue::Retiring && owner.releasePeer) ||
+             (owner.configured && (owner.phase == TXBlockAckQueue::Agreed ||
+                                   owner.phase == TXBlockAckQueue::Asking)) ||
              awdlPeers.find(owner.peer, awdlRadioNow()));
     };
     if (!wanted()) {
@@ -1535,10 +1559,24 @@ void ItlIwx::serviceAWDLTXBlockAck()
             ++awdlRadio.blockAckTXStats.agreements;
         }
     }
-    if (!error && owner.phase == TXBlockAckQueue::Agreed && !owner.paused &&
-        com.txq[owner.queue].queued && awdlRadioNow() - owner.lastProgressUS >= 2000000) {
-        ++awdlRadio.blockAckTXStats.retireStalls;
-        owner.retire(awdlRadioNow());
+    if (!error && owner.phase == TXBlockAckQueue::Agreed && com.txq[owner.queue].queued) {
+        const uint64_t stallNow = awdlRadioNow();
+        const uint64_t stalledUS = stallNow >= owner.lastProgressUS ? stallNow - owner.lastProgressUS : 0;
+        const bool peerObserved = awdlPeers.find(owner.peer, stallNow) != nullptr;
+        if (!owner.paused) {
+            if (stalledUS >= 2000000ULL) {
+                ++awdlRadio.blockAckTXStats.retireStalls;
+                if (!peerObserved) owner.releasePeer = true;
+                owner.retire(stallNow);
+            }
+        } else {
+            const uint64_t pausedLimitUS = peerObserved ? 4000000ULL : 2000000ULL;
+            if (stalledUS >= pausedLimitUS) {
+                ++awdlRadio.blockAckTXStats.retireStalls;
+                owner.releasePeer = !peerObserved;
+                owner.retire(stallNow);
+            }
+        }
     }
     if (!error && (owner.phase == TXBlockAckQueue::Agreed || owner.phase == TXBlockAckQueue::Asking) &&
         owner.configured && !owner.managementToken && !com.txq[owner.queue].queued) {
@@ -1699,16 +1737,52 @@ int ItlIwx::setAWDLTXWindow(uint64_t (*windowEnd)(const void *, uint64_t), const
     const auto phy = infra ? infra->in_phyctxt : nullptr;
     const auto channel = phy ? phy->channel : nullptr;
     const uint32_t mac = infra ? IWX_FW_CMD_ID_AND_COLOR(infra->in_id, infra->in_color) : 0;
+#ifdef AIRPORT_HAVE_AWDL_LOCAL_5GHZ
+    if (awdlRadio.channel > 14) {
+        const uint64_t seenNow = awdlRadioNow();
+        unsigned slot = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (awdlLocal5GHz[i].channel == awdlRadio.channel) { slot = i; break; }
+            if (!awdlLocal5GHz[i].channel || awdlLocal5GHz[i].seenUS < oldest) {
+                oldest = awdlLocal5GHz[i].seenUS;
+                slot = i;
+            }
+        }
+        awdlLocal5GHz[slot].channel = awdlRadio.channel;
+        awdlLocal5GHz[slot].seenUS = seenNow;
+    }
+#endif
+    auto peerShares5GHz = [&](uint16_t peerCh, uint64_t now) -> bool {
+        if (peerCh <= 14) return false;
+#ifdef AIRPORT_HAVE_AWDL_LOCAL_5GHZ
+        if (!awdlChannelAllowed(peerCh, 20)) return false;
+        bool hasLocal5GHz = false;
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint16_t localCh = awdlLocal5GHz[i].channel;
+            const uint64_t seen = awdlLocal5GHz[i].seenUS;
+            if (localCh > 14 && seen && now >= seen && now - seen <= 5000000ULL) {
+                hasLocal5GHz = true;
+                if (localCh == peerCh) return true;
+            }
+        }
+        return !hasLocal5GHz;
+#else
+        (void)now;
+        return true;
+#endif
+    };
     auto deadline = [&]() -> uint64_t {
         if (epoch != dmaEpoch || owner.epoch != epoch || cookie != owner.cookie ||
             !bss || !phy || com.sc_ic.ic_bss != bss || com.sc_ic.ic_state != IEEE80211_S_RUN ||
             com.ns_nstate != IEEE80211_S_RUN || infra->in_phyctxt != phy || phy->channel != channel ||
             IWX_FW_CMD_ID_AND_COLOR(infra->in_id, infra->in_color) != mac) return 0;
         if (awdlRadio.channel && awdlRadio.channel <= 14) {
-            const auto *txPeer = awdlPeers.find(owner.peer, awdlRadioNow());
+            const uint64_t checkNow = awdlRadioNow();
+            const auto *txPeer = awdlPeers.find(owner.peer, checkNow);
             if (txPeer && txPeer->haveSequence) {
                 for (unsigned s = 0; s < txPeer->sequence.count && s < 16; ++s)
-                    if (txPeer->sequence.channel[s] > 14) return 0;
+                    if (peerShares5GHz(txPeer->sequence.channel[s], checkNow)) return 0;
             }
         }
         return owner.phase == TXBlockAckQueue::Agreed && windowEnd && awdlRadio.ready &&

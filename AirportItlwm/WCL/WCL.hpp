@@ -1074,11 +1074,17 @@ struct CountryDeduplicator {
     char lastEffective[3];
     char lastFirmware[3];
     bool valid;
+    bool driverReady;
+    bool deliveredToWCL;
+    bool needsReadyResync;
 
     void reset() {
         memset(lastEffective, 0, sizeof(lastEffective));
         memset(lastFirmware, 0, sizeof(lastFirmware));
         valid = false;
+        driverReady = false;
+        deliveredToWCL = false;
+        needsReadyResync = false;
     }
 
     void noteDriverReset() {
@@ -1088,6 +1094,25 @@ struct CountryDeduplicator {
         lastFirmware[0] = '0';
         lastFirmware[1] = '0';
         lastFirmware[2] = '\0';
+        driverReady = false;
+        deliveredToWCL = false;
+        if (valid && !isWorldCode(lastEffective))
+            needsReadyResync = true;
+    }
+
+    bool noteDriverReady() {
+        driverReady = true;
+        const bool resync = needsReadyResync ||
+            (valid && !isWorldCode(lastEffective) && !deliveredToWCL);
+        needsReadyResync = false;
+        return resync;
+    }
+
+    void noteWCLPosted() {
+        if (driverReady)
+            deliveredToWCL = true;
+        else if (valid && !isWorldCode(lastEffective))
+            needsReadyResync = true;
     }
 
     static bool isWorldCode(const char *cc) {
@@ -1099,7 +1124,7 @@ struct CountryDeduplicator {
                (cc[0] == 'x' && cc[1] == '0');
     }
 
-    bool shouldNotify(const char *effectiveCC, const char *firmwareCC) {
+    bool shouldNotify(const char *effectiveCC, const char *firmwareCC, bool force = false) {
         if (isWorldCode(effectiveCC))
             return false;
         const char eff0 = effectiveCC[0];
@@ -1109,7 +1134,7 @@ struct CountryDeduplicator {
         const char fw1 = fwWorld ? '0' : firmwareCC[1];
         const bool effChanged = !valid || lastEffective[0] != eff0 || lastEffective[1] != eff1;
         const bool fwChanged = !fwWorld && (!valid || lastFirmware[0] != fw0 || lastFirmware[1] != fw1);
-        if (!effChanged && !fwChanged)
+        if (!force && !effChanged && !fwChanged)
             return false;
         lastEffective[0] = eff0;
         lastEffective[1] = eff1;
@@ -1118,9 +1143,157 @@ struct CountryDeduplicator {
         lastFirmware[1] = fw1;
         lastFirmware[2] = '\0';
         valid = true;
+        deliveredToWCL = false;
+        if (!driverReady)
+            needsReadyResync = true;
         return true;
     }
 };
+
+struct AWDLCountrySyncTracker {
+    uint64_t enableEpoch;
+    uint64_t notifiedEpoch;
+    uint64_t fallbackResyncEpoch;
+    char notifiedCountry[3];
+    char fallbackResyncCountry[3];
+
+    void reset() {
+        enableEpoch = 0;
+        notifiedEpoch = 0;
+        fallbackResyncEpoch = 0;
+        memset(notifiedCountry, 0, sizeof(notifiedCountry));
+        memset(fallbackResyncCountry, 0, sizeof(fallbackResyncCountry));
+    }
+
+    void noteDriverReset() {
+        memset(notifiedCountry, 0, sizeof(notifiedCountry));
+        memset(fallbackResyncCountry, 0, sizeof(fallbackResyncCountry));
+    }
+
+    void noteEnableTransition() {
+        ++enableEpoch;
+    }
+
+    void noteNotified(const char *cc, bool awdlReady) {
+        if (!awdlReady || CountryDeduplicator::isWorldCode(cc))
+            return;
+        notifiedCountry[0] = cc[0];
+        notifiedCountry[1] = cc[1];
+        notifiedCountry[2] = '\0';
+        notifiedEpoch = enableEpoch;
+    }
+
+    bool shouldResyncOnEnable(const char *cc, bool awdlReady) {
+        if (!awdlReady || CountryDeduplicator::isWorldCode(cc))
+            return false;
+        if (notifiedEpoch == enableEpoch &&
+            notifiedCountry[0] == cc[0] && notifiedCountry[1] == cc[1])
+            return false;
+        notifiedCountry[0] = cc[0];
+        notifiedCountry[1] = cc[1];
+        notifiedCountry[2] = '\0';
+        notifiedEpoch = enableEpoch;
+        return true;
+    }
+
+    static bool isWorldFallback44OnlySchedule(const uint8_t channels[16], bool ch149Allowed) {
+        if (!ch149Allowed || !channels)
+            return false;
+        bool has44 = false;
+        bool has149 = false;
+        for (unsigned i = 0; i < 16; ++i) {
+            if (channels[i] == 44) has44 = true;
+            else if (channels[i] == 149) has149 = true;
+        }
+        return has44 && !has149;
+    }
+
+    bool shouldResyncOnSchedule(const char *cc, const uint8_t channels[16],
+                                bool ch149Allowed, bool awdlReady) {
+        if (!awdlReady || CountryDeduplicator::isWorldCode(cc))
+            return false;
+        if (channels) {
+            for (unsigned i = 0; i < 16; ++i) {
+                if (channels[i] == 149) {
+                    noteNotified(cc, true);
+                    return false;
+                }
+            }
+        }
+        if (!isWorldFallback44OnlySchedule(channels, ch149Allowed))
+            return false;
+        if (fallbackResyncEpoch == enableEpoch &&
+            fallbackResyncCountry[0] == cc[0] && fallbackResyncCountry[1] == cc[1])
+            return false;
+        fallbackResyncCountry[0] = cc[0];
+        fallbackResyncCountry[1] = cc[1];
+        fallbackResyncCountry[2] = '\0';
+        fallbackResyncEpoch = enableEpoch;
+        return true;
+    }
+};
+
+namespace Detail {
+struct Tag0 {};
+struct Tag1 : Tag0 {};
+struct Tag2 : Tag1 {};
+
+template <typename T>
+inline auto requestCountryResyncImpl(T *self, Tag2)
+    -> decltype(self->deferWCLCountryUpdate(false, true), void()) {
+    self->deferWCLCountryUpdate(false, true);
+}
+template <typename T>
+inline auto requestCountryResyncImpl(T *self, Tag1)
+    -> decltype(self->deferWCLCountryUpdate(), void()) {
+    self->deferWCLCountryUpdate();
+}
+template <typename T>
+inline void requestCountryResyncImpl(T *, Tag0) {}
+
+template <typename T>
+inline auto noteAWDLCountryDeliveredImpl(T *awdl, const char *cc, Tag1)
+    -> decltype(awdl->noteAWDLCountryNotified(cc), void()) {
+    awdl->noteAWDLCountryNotified(cc);
+}
+template <typename T>
+inline void noteAWDLCountryDeliveredImpl(T *, const char *, Tag0) {}
+
+template <typename T>
+inline auto noteAWDLDriverResetImpl(T *awdl, Tag1)
+    -> decltype(awdl->noteAWDLDriverReset(), void()) {
+    awdl->noteAWDLDriverReset();
+}
+template <typename T>
+inline void noteAWDLDriverResetImpl(T *, Tag0) {}
+
+template <typename C>
+inline auto noteAWDLDriverResetOnControllerImpl(C *controller, Tag1)
+    -> decltype(controller->awdlInterface, void()) {
+    if (controller->awdlInterface)
+        noteAWDLDriverResetImpl(controller->awdlInterface, Tag1{});
+}
+template <typename C>
+inline void noteAWDLDriverResetOnControllerImpl(C *, Tag0) {}
+}
+
+template <typename T>
+inline void requestCountryResyncOn(T *self) {
+    if (self)
+        Detail::requestCountryResyncImpl(self, Detail::Tag2{});
+}
+
+template <typename T>
+inline void noteAWDLCountryDeliveredOn(T *awdl, const char *cc) {
+    if (awdl && cc)
+        Detail::noteAWDLCountryDeliveredImpl(awdl, cc, Detail::Tag1{});
+}
+
+template <typename C>
+inline void noteAWDLDriverResetOnController(C *controller) {
+    if (controller)
+        Detail::noteAWDLDriverResetOnControllerImpl(controller, Detail::Tag1{});
+}
 
 struct SplitScanSlot {
     const void *owner;

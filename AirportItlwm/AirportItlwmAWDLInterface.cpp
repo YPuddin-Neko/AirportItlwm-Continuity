@@ -419,6 +419,7 @@ bool AirportItlwmAWDLInterface::init(IO80211Controller *controller, ether_addr *
     address = *mac;
     interfaceEnabled = false;
     infrastructurePaused = false;
+    countrySync.reset();
     nativeSequenceValid = false;
     nativeDataPeerNotifications = 0;
     nativeDataPeerLockMisses = 0;
@@ -807,7 +808,14 @@ IOReturn AirportItlwmAWDLInterface::setEnabled(bool enabled)
             [](OSObject *, void *arg, void *on, void *, void *) -> IOReturn {
                 return static_cast<AirportItlwmAWDLInterface *>(arg)->setEnabled(on != nullptr);
             }, this, enabled ? this : nullptr);
+    const bool wasRequested = requested;
     requested = enabled;
+#if defined(KERNEL) || defined(AIRPORT_TEST_AWDL_COUNTRY_SYNC)
+    if (enabled && !wasRequested)
+        countrySync.noteEnableTransition();
+#else
+    (void)wasRequested;
+#endif
     if (!enabled) {
         infrastructurePaused = false;
         immediateBroadcast.size = 0;
@@ -826,10 +834,60 @@ IOReturn AirportItlwmAWDLInterface::setEnabled(bool enabled)
         }
         return error ? kIOReturnIOError : kIOReturnSuccess;
     }
+#if defined(KERNEL) || defined(AIRPORT_TEST_AWDL_COUNTRY_SYNC)
+    if (running)
+        maybeResyncAWDLCountry(false);
+#endif
     // Activation is asynchronous, as the infrastructure radio may still be joining.
     nextRetryUS = 0;
     if (timer) timer->setTimeoutMS(1);
     return kIOReturnSuccess;
+}
+
+void AirportItlwmAWDLInterface::noteAWDLCountryNotified(const char *cc)
+{
+    countrySync.noteNotified(cc, isAWDLCountrySyncReady());
+}
+
+void AirportItlwmAWDLInterface::noteAWDLDriverReset()
+{
+    countrySync.noteDriverReset();
+}
+
+void AirportItlwmAWDLInterface::maybeResyncAWDLCountry(bool worldFallbackSchedule)
+{
+    if (!isAWDLCountrySyncReady() || !radio)
+        return;
+#if defined(KERNEL) || defined(AIRPORT_TEST_AWDL_COUNTRY_SYNC)
+    auto *owner = OSDynamicCast(AirportItlwm, getController());
+    auto *netIf = owner ? OSDynamicCast(AirportItlwmSkywalkInterface, owner->fNetIf) : nullptr;
+    if (!owner || !netIf)
+        return;
+    apple80211_country_code_data country = {};
+    if (owner->getCOUNTRY_CODE(static_cast<OSObject *>(netIf), &country) != kIOReturnSuccess)
+        return;
+    const char *cc = reinterpret_cast<const char *>(country.cc);
+    if (AirportWCL::CountryDeduplicator::isWorldCode(cc))
+        return;
+    const bool ch149Allowed = radio->awdlChannelAllowed(149);
+    if (worldFallbackSchedule) {
+        if (countrySync.shouldResyncOnSchedule(cc, sync.channels, ch149Allowed, true))
+            netIf->requestAWDLCountryResync();
+        return;
+    }
+    if (sequenceConfigured) {
+        for (unsigned i = 0; i < 16; ++i) {
+            if (sync.channels[i] == 149) {
+                countrySync.noteNotified(cc, true);
+                return;
+            }
+        }
+    }
+    if (countrySync.shouldResyncOnEnable(cc, true))
+        netIf->requestAWDLCountryResync();
+#else
+    (void)worldFallbackSchedule;
+#endif
 }
 
 IOReturn AirportItlwmAWDLInterface::request(Request operation, void *data)
@@ -1275,6 +1333,9 @@ IOReturn AirportItlwmAWDLInterface::handle(Request operation, void *data)
         nativeSequenceValid = true;
         sequenceConfigured = true;
         regulatoryPlanBlocked = false;
+#if defined(KERNEL) || defined(AIRPORT_TEST_AWDL_COUNTRY_SYNC)
+        maybeResyncAWDLCountry(true);
+#endif
         nextRetryUS = 0;
         if (timer) timer->setTimeoutMS(1);
         setProperty("ChannelSequenceError", uint32_t(0), 32);
@@ -3358,6 +3419,9 @@ void AirportItlwmAWDLInterface::tick()
                 if (running && requested && radio->awdlRadio.ready)
                     bsd->startOutputThread();
             }
+#if defined(KERNEL) || defined(AIRPORT_TEST_AWDL_COUNTRY_SYNC)
+            maybeResyncAWDLCountry(false);
+#endif
         } else {
             // Keep the peer manager alive across AP reassociation. Its link-down
             // callback disables sync, which would remove the radio restart request.

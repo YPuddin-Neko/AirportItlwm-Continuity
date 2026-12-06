@@ -467,22 +467,21 @@ ieee80211_classify(struct ieee80211com *ic, mbuf_t m)
         return 0;
 
     /*
-     * Map Differentiated Services Codepoint field (see RFC2474).
-     * Preserves backward compatibility with IP Precedence field.
+     * Map IP DSCP / precedence bits to IEEE 802.11e User Priority (TID):
+     * BE -> 0, BK -> 1, VI -> 4, VO -> 6.
      */
-    switch (ds_field & 0xfc) {
+    switch (ds_field & 0xe0) {
         case IPTOS_PREC_PRIORITY:
-            return EDCA_AC_VI;
-        case IPTOS_PREC_IMMEDIATE:
-            return EDCA_AC_BK;
+            return 1; /* AC_BK */
         case IPTOS_PREC_FLASH:
         case IPTOS_PREC_FLASHOVERRIDE:
+            return 4; /* AC_VI */
         case IPTOS_PREC_CRITIC_ECP:
         case IPTOS_PREC_INTERNETCONTROL:
         case IPTOS_PREC_NETCONTROL:
-            return EDCA_AC_VO;
+            return 6; /* AC_VO */
         default:
-            return EDCA_AC_BE;
+            return 0; /* AC_BE */
     }
 }
 

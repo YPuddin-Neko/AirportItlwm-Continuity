@@ -31,7 +31,12 @@ struct AirportItlwmSkywalkInterface::CountryUpdate {
     bool channelComplete;
 };
 
-void AirportItlwmSkywalkInterface::deferWCLCountryUpdate(bool channelComplete)
+void AirportItlwmSkywalkInterface::requestAWDLCountryResync()
+{
+    deferWCLCountryUpdate(false, true);
+}
+
+void AirportItlwmSkywalkInterface::deferWCLCountryUpdate(bool channelComplete, bool force)
 {
     auto queue = instance->getWorkQueue();
     if (wclStopping || !_fCommandGate || !queue)
@@ -42,7 +47,7 @@ void AirportItlwmSkywalkInterface::deferWCLCountryUpdate(bool channelComplete)
             fHalService->getDriverInfo()->getFirmwareCountryCode() : nullptr;
         if (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess) {
             if (!AirportWCL::countryDeduplicatorFor(this).shouldNotify(
-                    reinterpret_cast<const char *>(country.cc), fwCC))
+                    reinterpret_cast<const char *>(country.cc), fwCC, force))
                 return;
         } else if (AirportWCL::CountryDeduplicator::isWorldCode(fwCC)) {
             return;
@@ -60,7 +65,12 @@ void AirportItlwmSkywalkInterface::deferWCLCountryUpdate(bool channelComplete)
     update->controller = instance;
     update->gate = _fCommandGate;
     update->queue = queue;
-    update->generation = channelComplete ? wclCountryReloadPending : ++wclCountryGeneration;
+    if (!channelComplete) {
+        update->generation = ++wclCountryGeneration;
+        wclCountryReloadPending = update->generation;
+    } else {
+        update->generation = wclCountryReloadPending;
+    }
     update->readSerial = wclChannelReadSerial;
     update->channelComplete = channelComplete;
     retain();
@@ -95,6 +105,7 @@ IOReturn AirportItlwmSkywalkInterface::wclCountryUpdateGated(
         return kIOReturnNotPermitted;
     if (!update->channelComplete) {
         update->interface->wclCountryReloadPending = update->generation;
+        AirportWCL::countryDeduplicatorFor(update->interface).noteWCLPosted();
         update->interface->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, nullptr, 0, true);
     } else if (update->generation == update->interface->wclCountryReloadPending &&
                update->readSerial == update->interface->wclChannelReadSerial) {
@@ -109,8 +120,14 @@ IOReturn AirportItlwmSkywalkInterface::wclCountryUpdateGated(
             awdl->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, nullptr, 0, false);
             if (!update->interface->wclStopping &&
                 update->generation == update->interface->wclCountryGeneration &&
-                update->controller->awdlInterface == awdl)
+                update->controller->awdlInterface == awdl) {
                 awdl->postMessage(AirportWCL::ChannelSpecQueryCompleted, nullptr, 0, false);
+                apple80211_country_code_data country = {};
+                if (update->controller->getCOUNTRY_CODE(
+                        static_cast<OSObject *>(update->interface), &country) == kIOReturnSuccess)
+                    AirportWCL::noteAWDLCountryDeliveredOn(
+                        awdl, reinterpret_cast<const char *>(country.cc));
+            }
             awdl->release();
         }
 #endif
@@ -1048,6 +1065,8 @@ void AirportItlwmSkywalkInterface::handleWCLAvailability(bool ready)
         if (ready) {
             resumeWCLJoin();
             resumeWCLScan();
+            if (AirportWCL::countryDeduplicatorFor(this).noteDriverReady())
+                AirportWCL::requestCountryResyncOn(this);
         }
         return;
     }
@@ -1063,6 +1082,8 @@ void AirportItlwmSkywalkInterface::handleWCLAvailability(bool ready)
     if (ready) {
         resumeWCLJoin();
         resumeWCLScan();
+        if (AirportWCL::countryDeduplicatorFor(this).noteDriverReady())
+            AirportWCL::requestCountryResyncOn(this);
     }
 }
 
@@ -1086,6 +1107,9 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
         case IEEE80211_EVT_DRIVER_RESET_BEGIN: {
             ++wclCountryGeneration;
             AirportWCL::countryDeduplicatorFor(this).noteDriverReset();
+#if __IO80211_TARGET == __MAC_15_2
+            AirportWCL::noteAWDLDriverResetOnController(instance);
+#endif
             portAuthorized = false;
             updateWCLLinkQuality(true);
             if (ic->ic_wcl_mac_reconfig) {
@@ -1100,6 +1124,9 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
             if (code == IEEE80211_EVT_DRIVER_STOPPED) {
                 ++wclCountryGeneration;
                 AirportWCL::countryDeduplicatorFor(this).noteDriverReset();
+#if __IO80211_TARGET == __MAC_15_2
+                AirportWCL::noteAWDLDriverResetOnController(instance);
+#endif
             }
             handleWCLAvailability(code == IEEE80211_EVT_DRIVER_READY);
             break;
