@@ -566,7 +566,7 @@ int main() {
         auto s207_0 = infraPacket(d, 0, 207, 2070);
         receiveInfraSubframe(d, s207_0.get(), baid, 207, 206, 0, false);
         assert(d.apDelivered.empty() && buf.num_stored == 1);
-        assert(buf.reorder_timer->deadline == nowUS + 100000ULL);
+        assert(buf.reorder_timer->deadline == nowUS + 25000ULL);
         fireReorderTimer(buf);
         assert((d.apDelivered == std::vector<uint16_t>{2070}));
         assert(buf.head_sn == 208 && buf.num_stored == 0);

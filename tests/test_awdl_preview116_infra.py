@@ -100,14 +100,14 @@ class Preview116InfraRegressions(unittest.TestCase):
 
     def test_p116_en1_rxba_25ms_non_resetting_deadline_and_multi_gap_remaining_wait(self):
         extra = INFRA_HELPERS + r"""
-static_assert(RX_REORDER_BUF_TIMEOUT_MQ_USEC == 100000ULL,
-              "en1 RXBA reorder timeout must be 100 ms (100000 us)");
+static_assert(RX_REORDER_BUF_TIMEOUT_MQ_USEC == 25000ULL,
+              "en1 RXBA reorder timeout must be 25 ms (25000 us)");
 static_assert(IEEE80211_BA_MAX_WINSZ == 64,
               "802.11ac VHT Compressed BA window maximum must remain 64");
 
 int main() {
     // 1. en1 (sta_id == IWX_STATION_ID): gap at sn = 100 followed by 101..120 over 7.6 ms
-    //    must keep the initial +100 ms deadline without resetting on any subsequent frame.
+    //    must keep the initial +25 ms deadline without resetting on any subsequent frame.
     {
         ItlIwx d;
         const unsigned baid = startInfra(d, 0, 100, 64);
@@ -115,7 +115,7 @@ int main() {
         assert(buf.buf_size == 64 && buf.head_sn == 100);
 
         const uint64_t t0 = nowUS;
-        const uint64_t expectedDeadline = t0 + 100000ULL;
+        const uint64_t expectedDeadline = t0 + 25000ULL;
         std::vector<std::unique_ptr<Packet>> burst;
         std::vector<uint16_t> expectedTags;
         for (uint16_t sn = 101; sn <= 120; ++sn) {
@@ -129,7 +129,7 @@ int main() {
         }
         assert(buf.num_stored == 20);
 
-        // At t0 + 100 ms, timer expires once and flushes all 101..120 in exact order.
+        // At t0 + 25 ms, timer expires once and flushes all 101..120 in exact order.
         fireReorderTimer(buf);
         assert(d.apDelivered == expectedTags);
         assert(buf.head_sn == 121);
@@ -138,23 +138,23 @@ int main() {
         for (const auto &pkt : burst) assert(pkt->frees == 1);
 
         // 2. Two-gap window on en1: gap at 121 (122 arrives at t1) and gap at 123
-        //    (124 arrives at t1 + 6 ms). When 122 expires at t1 + 100 ms, 124 must wait
-        //    only its remaining 6 ms (t1 + 106 ms), not an extra full 100 ms (t1 + 200 ms)!
+        //    (124 arrives at t1 + 6 ms). When 122 expires at t1 + 25 ms, 124 must wait
+        //    only its remaining 6 ms (t1 + 31 ms), not an extra full 25 ms (t1 + 50 ms)!
         d.apDelivered.clear();
         const uint64_t t1 = nowUS;
         auto p122 = infraPacket(d, 0, 122, 2122);
         receiveInfra(d, p122.get(), baid, 122, 100);
-        assert(buf.reorder_timer->deadline == t1 + 100000ULL);
+        assert(buf.reorder_timer->deadline == t1 + 25000ULL);
 
         nowUS = t1 + 6000ULL;
         auto p124 = infraPacket(d, 0, 124, 2124);
         receiveInfra(d, p124.get(), baid, 124, 100);
-        assert(buf.reorder_timer->deadline == t1 + 100000ULL);
+        assert(buf.reorder_timer->deadline == t1 + 25000ULL);
 
         fireReorderTimer(buf);
         assert((d.apDelivered == std::vector<uint16_t>{2122}) && p122->frees == 1 && !p124->frees);
         assert(buf.head_sn == 123 && buf.num_stored == 1);
-        assert(buf.reorder_timer->deadline == t1 + 106000ULL);
+        assert(buf.reorder_timer->deadline == t1 + 31000ULL);
 
         fireReorderTimer(buf);
         assert((d.apDelivered == std::vector<uint16_t>{2122, 2124}) && p124->frees == 1);

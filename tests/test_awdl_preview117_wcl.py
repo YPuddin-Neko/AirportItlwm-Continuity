@@ -969,20 +969,18 @@ struct AirportItlwm {
 int main() {
     AirportItlwm drv;
     // Prepare 500 synthetic packets in Skywalk/XNU output queue:
-    // 3 batches of 64 (192 pkts) return kIOReturnSuccess while HW ring has room;
-    // 4th batch of 64 drains 32 into HW ring (hitting hi_mark=224 -> ifq_oactive=1),
-    // stages the remaining 32 in if_snd (<= 64 cap), and immediately returns kIOReturnNoResources!
+    // 1st batch of 128 returns kIOReturnSuccess while HW ring has room (128 < 224);
+    // 2nd batch of 128 drains 96 into HW ring (hitting hi_mark=224 -> ifq_oactive=1),
+    // stages the remaining 32 in if_snd (<= 256 cap), and immediately returns kIOReturnNoResources!
     std::vector<FakeMbuf> pool(500);
     for (auto &pkt : pool) drv.en1BSD.pending.push_back(&pkt);
 
-    for (unsigned call = 0; call < 3; ++call) {
-        assert(drv.outputStart(&drv.en1BSD, 0) == kIOReturnSuccess);
-    }
-    assert(drv.hal.hwRingQueued == 192);
+    assert(drv.outputStart(&drv.en1BSD, 0) == kIOReturnSuccess);
+    assert(drv.hal.hwRingQueued == 128);
     assert(drv.hal.ic.ic_ac.ac_if.if_snd.ifq_oactive == 0);
     assert(drv.hal.pq.getSize() == 0);
 
-    // 4th call hits hwRingHiMark (224), latches ifq_oactive=1, and signals NoResources immediately:
+    // 2nd call hits hwRingHiMark (224), latches ifq_oactive=1, and signals NoResources immediately:
     assert(drv.outputStart(&drv.en1BSD, 0) == kIOReturnNoResources);
     assert(drv.hal.hwRingQueued == 224);
     assert(drv.hal.ic.ic_ac.ac_if.if_snd.ifq_oactive == 1);
@@ -1000,7 +998,7 @@ int main() {
     drv.hal.hwRingQueued = 0;
     drv.hal.ic.ic_ac.ac_if.if_snd.ifq_oactive = 0;
     assert(drv.outputStart(&drv.en1BSD, 0) == kIOReturnSuccess);
-    assert(drv.hal.transmitted.size() == 224 + 32 + 64);
+    assert(drv.hal.transmitted.size() == 224 + 32 + 128);
 
     // Verify awdlBSD and llwBSD fast paths remain intact:
     assert(drv.outputStart(drv.awdlBSD, 0) == kIOReturnSuccess && drv.awdl.awdlCalls == 1);

@@ -35,6 +35,26 @@ def _control_harness(main_cpp: str) -> str:
         "static uint64_t mockNowUS = 1010000;\nstatic uint64_t awdlNow() { return mockNowUS; }",
     )
     source = source.replace(
+        "struct {\n"
+        "        bool ready=false;unsigned channel=44;uint8_t widthMHz=20;uint64_t dwellStarts=0;\n"
+        "        struct { uint32_t wideFaultCount=0; } fwHealth;\n"
+        "        bool wideCircuitTripped() const { return fwHealth.wideFaultCount >= 2; }\n"
+        "    } awdlRadio;",
+        "struct {\n"
+        "        bool ready=false, llwRealtime=false;unsigned channel=44;uint8_t widthMHz=20;uint64_t dwellStarts=0;\n"
+        "        uint32_t realtimeSessionMask=0;\n"
+        "        uint64_t lastHeavyTXPayloadUS=0, lastHeavyRXPayloadUS=0;\n"
+        "        struct { uint32_t wideFaultCount=0; } fwHealth;\n"
+        "        bool wideCircuitTripped() const { return fwHealth.wideFaultCount >= 2; }\n"
+        "        bool heavyTransmitActive(uint64_t now) const {\n"
+        "            return lastHeavyTXPayloadUS && now >= lastHeavyTXPayloadUS && now - lastHeavyTXPayloadUS < 2000000ULL;\n"
+        "        }\n"
+        "        bool heavyReceiveActive(uint64_t now) const {\n"
+        "            return lastHeavyRXPayloadUS && now >= lastHeavyRXPayloadUS && now - lastHeavyRXPayloadUS < 2000000ULL;\n"
+        "        }\n"
+        "    } awdlRadio;",
+    )
+    source = source.replace(
         "return (width==20 || (width==80&&channel==149&&allow80)) &&",
         "return (width==20 || (width==80&&(channel==149||channel==44||channel==48||channel==52)&&allow80)) &&",
     )
@@ -229,13 +249,14 @@ int main() {
     i.device.ap.ni_chw = 5; // 160 MHz AP
     i.device.allow80 = true;
 
-    // Active Sidecar peer (recent unicast data < 2s, unregistered: cached=0, llwParamsEnabled=false):
+    // Active Sidecar peer (recent heavy TX < 2s, unregistered: cached=0, llwParamsEnabled=false):
     const uint8_t ipad[6] = {2, 0, 0, 0, 0, 22};
     auto &p = i.device.awdlPeers.peers[0];
     p.occupied = true;
     copyAddress(p.address, ipad);
     p.lastSeenUS = mockNowUS;
     p.lastUnicastDataUS = mockNowUS - 100000;
+    i.device.awdlRadio.lastHeavyTXPayloadUS = mockNowUS - 100000;
 
     // Install sync frame template containing TLV 24 + TLV 21 + TLV 7 + TLV 17 + TLV 32:
     uint8_t tpl[256] = {};

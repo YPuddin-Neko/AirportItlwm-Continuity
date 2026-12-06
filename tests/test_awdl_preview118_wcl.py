@@ -1312,17 +1312,19 @@ struct AirportItlwm {
 
 int main() {
     AirportItlwm drv;
-    std::vector<FakeMbuf> pool(200);
+    std::vector<FakeMbuf> pool(400);
     for (auto &pkt : pool) drv.en1BSD.pending.push_back(&pkt);
 
     // Even if if_start temporarily leaves packets in if_snd without setting oactive,
-    // outputStart NEVER stages more than 64 packets inside FIFO if_snd!
+    // outputStart pulls 128-packet batches and never stages more than 256 packets inside if_snd.
     drv.hal.holdInIfSnd = true;
+    assert(drv.outputStart(&drv.en1BSD, 0) == kIOReturnSuccess);
+    assert(drv.hal.pq.getSize() == 128);
     assert(drv.outputStart(&drv.en1BSD, 0) == kIOReturnNoResources);
-    assert(drv.hal.pq.getSize() == 64);
+    assert(drv.hal.pq.getSize() == 256);
     assert(drv.outputStart(&drv.en1BSD, 0) == kIOReturnNoResources);
-    assert(drv.hal.pq.getSize() == 64);
-    assert(drv.en1BSD.pending.size() == 200 - 64);
+    assert(drv.hal.pq.getSize() == 256);
+    assert(drv.en1BSD.pending.size() == 400 - 256);
     return 0;
 }
 """

@@ -4245,7 +4245,7 @@ iwx_clear_reorder_buffer(struct iwx_softc *sc, struct iwx_rxba_data *rxba)
     rxba->baid = IWX_RX_REORDER_DATA_INVALID_BAID;
 }
 
-#define RX_REORDER_BUF_TIMEOUT_MQ_USEC (100000ULL)
+#define RX_REORDER_BUF_TIMEOUT_MQ_USEC (25000ULL)
 
 void ItlIwx::
 iwx_rx_ba_session_expired(void *arg)
@@ -6237,8 +6237,15 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
                 mbuf_adj(m, 2);
             }
             if (receiveAWDLReordered(m, desc, ml)) {
-                const bool barRateV2 = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
-                const uint32_t barRawRate = barRateV2 ?
+                const bool barDescV3 = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
+                bool barRateV2 = barDescV3;
+#if defined(KERNEL) || defined(AIRPORT_TEST_RX_NOTIF_VER)
+                if (!barRateV2) {
+                    const uint8_t rxNotifVer = iwx_lookup_notif_ver(sc, IWX_LEGACY_GROUP, IWX_REPLY_RX_MPDU_CMD);
+                    barRateV2 = rxNotifVer >= 4 && rxNotifVer != IWX_FW_CMD_VER_UNKNOWN;
+                }
+#endif
+                const uint32_t barRawRate = barDescV3 ?
                     le32toh(desc->v3.rate_n_flags) : le32toh(desc->v1.rate_n_flags);
                 awdlRadio.recordRXRate(barRawRate, barRateV2);
                 return;
@@ -6304,8 +6311,15 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
 
 #ifdef AIRPORT_WCL
     // Peer discovery frames must not update the AP node's replay/sequence state.
-    const bool awdlRateV2 = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
-    const uint32_t awdlRawRate = awdlRateV2 ?
+    const bool awdlDescV3 = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
+    bool awdlRateV2 = awdlDescV3;
+#if defined(KERNEL) || defined(AIRPORT_TEST_RX_NOTIF_VER)
+    if (!awdlRateV2) {
+        const uint8_t rxNotifVer = iwx_lookup_notif_ver(sc, IWX_LEGACY_GROUP, IWX_REPLY_RX_MPDU_CMD);
+        awdlRateV2 = rxNotifVer >= 4 && rxNotifVer != IWX_FW_CMD_VER_UNKNOWN;
+    }
+#endif
+    const uint32_t awdlRawRate = awdlDescV3 ?
         le32toh(desc->v3.rate_n_flags) : le32toh(desc->v1.rate_n_flags);
     if (receiveAWDLReordered(m, desc, ml)) {
         awdlRadio.recordRXRate(awdlRawRate, awdlRateV2);
@@ -8562,8 +8576,21 @@ iwx_flush_sta(struct iwx_softc *sc, struct iwx_node *in)
         goto done;
 
 done:
-    if (generation == sc->sc_generation)
+    if (generation == sc->sc_generation) {
         sc->sc_flags &= ~IWX_FLAG_TXFLUSH;
+        struct _ifnet *ifp = &sc->sc_ic.ic_if;
+        if (!(sc->sc_flags & IWX_FLAG_SHUTDOWN) &&
+            (ifp->if_flags & IFF_RUNNING) &&
+            sc->sc_ic.ic_state == IEEE80211_S_RUN &&
+            sc->ns_nstate == IEEE80211_S_RUN) {
+            if (!ifq_empty(&ifp->if_snd) && !ifq_is_oactive(&ifp->if_snd))
+                (*ifp->if_start)(ifp);
+#ifdef __PRIVATE_SPI__
+            if (ifp->iface)
+                ifp->iface->signalOutputThread();
+#endif
+        }
+    }
     return err;
 }
 
@@ -15626,7 +15653,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     ic->ic_txbfcaps = 0;
     ic->ic_aselcaps = 0;
     ic->ic_ampdu_params = (IEEE80211_AMPDU_PARAM_SS_4 | 0x3 /* 64k */);
-    ic->ic_caps |= (IEEE80211_C_QOS | IEEE80211_C_TX_AMPDU_SETUP_IN_HW | IEEE80211_C_TX_AMPDU);
+    ic->ic_caps |= (IEEE80211_C_QOS | IEEE80211_C_TX_AMPDU_SETUP_IN_HW | IEEE80211_C_TX_AMPDU | IEEE80211_C_AMSDU_IN_AMPDU);
     ic->ic_caps |= IEEE80211_C_SUPPORTS_VHT_EXT_NSS_BW;
     
     ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;

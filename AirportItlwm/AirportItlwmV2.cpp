@@ -816,11 +816,11 @@ IOReturn AirportItlwm::outputStart(IONetworkInterface *interface, IOOptionBits o
         (*ifp->if_start)(ifp);
     if (ifq_is_oactive(&ifp->if_snd))
         return kIOReturnNoResources;
-    const uint32_t capacity = MIN(64U, ifp->if_snd.queue->getCapacity());
+    const uint32_t capacity = MIN(256U, ifp->if_snd.queue->getCapacity());
     const uint32_t queued = ifq_len(&ifp->if_snd);
     if (queued >= capacity)
         return kIOReturnNoResources;
-    const uint32_t count = MIN(64U, capacity - queued);
+    const uint32_t count = MIN(128U, capacity - queued);
     if (interface->dequeueOutputPackets(count, &m) != kIOReturnSuccess || !m)
         return kIOReturnSuccess;
     while (m) {

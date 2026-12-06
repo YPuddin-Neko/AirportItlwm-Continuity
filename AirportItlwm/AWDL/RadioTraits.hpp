@@ -118,6 +118,18 @@ inline auto notifyTxFlushed(const R &r, void *receiver, uint64_t token, int)
     return true;
 }
 template <typename R>
+inline auto realtimeOrHeavyMedia(const R &r, uint64_t nowUS, int)
+    -> decltype(r.llwRealtime || r.realtimeSessionMask != 0 ||
+                r.heavyTransmitActive(nowUS) || r.heavyReceiveActive(nowUS)) {
+    return r.llwRealtime || r.realtimeSessionMask != 0 ||
+        r.heavyTransmitActive(nowUS) || r.heavyReceiveActive(nowUS);
+}
+template <typename R>
+inline bool realtimeOrHeavyMedia(const R &r, uint64_t, long) {
+    return realtimeMask(r, 0) != 0;
+}
+
+template <typename R>
 inline bool notifyTxFlushed(const R &, void *, uint64_t, long) {
     return false;
 }
@@ -165,6 +177,10 @@ inline void setTxFlushedCallbackOn(R &r, void (*fn)(void *, uint64_t)) {
 template <typename R>
 inline bool notifyTxFlushedOn(const R &r, void *receiver, uint64_t token) {
     return Detail::notifyTxFlushed(r, receiver, token, 0);
+}
+template <typename R>
+inline bool realtimeOrHeavyMediaActiveOf(const R &r, uint64_t nowUS) {
+    return Detail::realtimeOrHeavyMedia(r, nowUS, 0);
 }
 }
 

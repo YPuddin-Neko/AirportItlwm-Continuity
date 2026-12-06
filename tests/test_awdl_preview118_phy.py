@@ -30,7 +30,7 @@ class Preview118PhyRegressions(unittest.TestCase):
     def test_p118_station0_singleton_tvqm_and_add_sta_chw_mpdu_density_bc_tbl(self):
         iwx_src = (support.ROOT / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
         attach_src = definition("itlwm/hal_iwx/ItlIwx.cpp", "ItlIwx::iwx_attach")
-        self.assertNotIn("IEEE80211_C_AMSDU_IN_AMPDU", attach_src)
+        self.assertIn("IEEE80211_C_AMSDU_IN_AMPDU", attach_src)
         self.assertNotIn("iwx_sta_tx_agg", iwx_src)
 
         alloc_ring_src = definition("itlwm/hal_iwx/ItlIwx.cpp", "ItlIwx::iwx_alloc_tx_ring")
@@ -197,36 +197,36 @@ int main() {
 // SESSION_EXPIRED_DEF
 
 int main() {
-    // 1. Station 0 100 ms reorder timeout survives a 64 ms AWDL channel switch without
-    //    flushing out-of-order holes prematurely, then flushes cleanly at 100 ms if lost.
+    // 1. Station 0 25 ms reorder timeout survives a 16 ms gap without
+    //    flushing out-of-order holes prematurely, then flushes cleanly at 25 ms if lost.
     {
         ItlIwx d;
         const unsigned baid = startInfra(d, 0, 100, 64);
         auto &buf = d.com.sc_rxba_data[baid].reorder_buf;
 
-        // SN=100 missing while SN=101 arrives right before a 64 ms AWDL dwell:
+        // SN=100 missing while SN=101 arrives:
         auto s101 = infraPacket(d, 0, 101, 1010);
         receiveInfra(d, s101.get(), baid, 101, 100);
         assert(d.apDelivered.empty() && buf.num_stored == 1);
-        assert(buf.reorder_timer->deadline == nowUS + 100000ULL);
+        assert(buf.reorder_timer->deadline == nowUS + 25000ULL);
 
-        // Even if timer callback is polled at +64 ms, hole has not expired yet:
-        nowUS += 64000ULL;
+        // Even if timer callback is polled at +16 ms, hole has not expired yet:
+        nowUS += 16000ULL;
         ItlIwx::iwx_reorder_timer_expired(&buf);
         assert(d.apDelivered.empty() && buf.head_sn == 100 && buf.num_stored == 1);
 
-        // AP retransmits missing SN=100 upon home-channel return -> strict in-order delivery!
+        // AP retransmits missing SN=100 -> strict in-order delivery!
         auto s100 = infraPacket(d, 0, 100, 1000);
         receiveInfra(d, s100.get(), baid, 100, 102);
         assert((d.apDelivered == std::vector<uint16_t>{1000, 1010}));
         assert(d.com.sc_ic.ic_stats.is_ht_rx_frame_below_ba_winstart == 0);
         assert(buf.head_sn == 102 && buf.num_stored == 0);
 
-        // Genuine loss of SN=102 flushes SN=103 after 100 ms:
+        // Genuine loss of SN=102 flushes SN=103 after 25 ms:
         d.apDelivered.clear();
         auto s103 = infraPacket(d, 0, 103, 1030);
         receiveInfra(d, s103.get(), baid, 103, 102);
-        assert(buf.reorder_timer->deadline == nowUS + 100000ULL);
+        assert(buf.reorder_timer->deadline == nowUS + 25000ULL);
         fireReorderTimer(buf);
         assert((d.apDelivered == std::vector<uint16_t>{1030}));
         assert(buf.head_sn == 104 && buf.num_stored == 0);

@@ -349,8 +349,8 @@ int main() {
 
     def test_v253_fix3_infra_vi_vo_rxba_25ms_and_be_bk_awdl_llw_preserved(self):
         extra = p116.INFRA_HELPERS + r"""
-static_assert(RX_REORDER_BUF_TIMEOUT_MQ_USEC == 100000ULL,
-              "BE/BK default macro must remain 100 ms");
+static_assert(RX_REORDER_BUF_TIMEOUT_MQ_USEC == 25000ULL,
+              "BE/BK default macro must be 25 ms");
 
 int main() {
     // 1. Infra TID 4..7 (AC_VI / AC_VO) MUST arm at +25 ms and release at +25 ms:
@@ -384,7 +384,7 @@ int main() {
         assert(p101->frees == 1 && p103->frees == 1);
     }
 
-    // 2. Infra TID 0..3 (BE / BK) MUST stay at 100 ms:
+    // 2. Infra TID 0..3 (BE / BK) use 25 ms reorder timeout:
     for (uint8_t tid : {uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3)}) {
         ItlIwx d;
         const unsigned baid = startInfra(d, tid, 200, 64);
@@ -392,7 +392,7 @@ int main() {
         const uint64_t t0 = nowUS;
         auto p201 = infraPacket(d, tid, 201, 6000 + tid);
         receiveInfra(d, p201.get(), baid, 201, 200);
-        assert(buf.reorder_timer->deadline == t0 + 100000ULL);
+        assert(buf.reorder_timer->deadline == t0 + 25000ULL);
         fireReorderTimer(buf);
         assert((d.apDelivered == std::vector<uint16_t>{uint16_t(6000 + tid)}) && p201->frees == 1);
     }

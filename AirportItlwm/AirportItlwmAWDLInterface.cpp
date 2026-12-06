@@ -1292,8 +1292,10 @@ IOReturn AirportItlwmAWDLInterface::handle(Request operation, void *data)
                 nextDiverged = true;
         }
         const uint64_t seqNow = awdlNow();
+        const bool realtimeOrHeavyMedia = llwParamsEnabled ||
+            AirportAWDL::realtimeOrHeavyMediaActiveOf(radio->awdlRadio, seqNow);
         bool strictZeroPunchout = false;
-        if (sequenceConfigured && AirportAWDL::interfaceContinuityMediaActive(*this, seqNow) &&
+        if (sequenceConfigured && realtimeOrHeavyMedia &&
             !AirportAWDL::controllerLiveScanActive(ic)) {
             bool subset = true, punchedOut = false, keptNonZero = false;
             for (unsigned i = 0; i < 16; ++i) {
@@ -1911,11 +1913,14 @@ void AirportItlwmAWDLInterface::serviceTXBlockAck()
                 }
                 return false;
             };
+            const bool hasQueued = state.blockAckTX.configured &&
+                self->radio->com.txq[state.blockAckTX.queue].queued;
             const bool txIdle = state.blockAckTX.phase == TXBlockAckQueue::Agreed &&
-                !(state.blockAckTX.configured && self->radio->com.txq[state.blockAckTX.queue].queued) &&
-                state.blockAckTX.lastDataUS && now >= state.blockAckTX.lastDataUS &&
-                now - state.blockAckTX.lastDataUS > 1500000ULL &&
-                !hasPeerTraffic();
+                !hasQueued && !hasPeerTraffic() &&
+                !(state.blockAckTX.receiveProbeUntilUS > now) &&
+                ((state.blockAckTX.paused && !state.blockAckTX.lastDataUS) ||
+                 (state.blockAckTX.lastDataUS && now >= state.blockAckTX.lastDataUS &&
+                  now - state.blockAckTX.lastDataUS > 1500000ULL));
             if (txIdle) return 0;
             const uint64_t localRemain = state.listener ? local.untilChannelChangeUS : local.untilNextEAWUS;
             const uint64_t remoteRemain = state.listener ? remote.untilChannelChangeUS : remote.untilNextEAWUS;
@@ -3170,6 +3175,9 @@ void AirportItlwmAWDLInterface::updateAvailability()
         now = awdlNow();
         if (!requested || stopping || regulatoryPlanBlocked || regulatoryStopRequired || !state.ready ||
             state.fault || !sync.window(now, window) || !window.channel) return false;
+        const unsigned slot = sync.presence ? (window.counter / sync.presence) % 16 : 0;
+        if (sync.scanPunchoutPreservedUntilUS && !sync.punchoutFallbackChannels[slot])
+            return false;
         counter = window.counter - window.counter % sync.presence;
         transmitClockReady = sync.transmitReady(now);
         return transmitClockReady ||

@@ -138,6 +138,22 @@ static inline bool isUnicastPTPHeader(const uint8_t *header, size_t copyLen, siz
     return isPTPPayload(be16(header + 12), header + 14, copyLen - 14, totalSize - 14);
 }
 
+static inline bool unwrapLengthPrefixedSNAP(const uint8_t *&p, size_t &size)
+{
+    if (size < 24 || p[0] != 0xaa || p[1] != 0xaa || p[2] != 3 ||
+        p[3] != 0 || p[4] != 0 || p[5] != 0)
+        return false;
+    const size_t inner = be16(p + 6);
+    if (inner < 16 || inner > size - 8 || (size - 8 - inner) > 3)
+        return false;
+    if (!matchesBytes8(p + 8, SNAP) && !matchesBytes8(p + 8, LLW_SNAP) &&
+        !matchesBytes8(p + 8, LLW_APPLE_SNAP))
+        return false;
+    p += 8;
+    size = inner;
+    return true;
+}
+
 static inline bool isUnicastPTPMPDU(const uint8_t *mpdu, size_t size)
 {
     if (!mpdu || size < 24 || (mpdu[0] != 0x08 && mpdu[0] != 0x88) ||
@@ -150,7 +166,8 @@ static inline bool isUnicastPTPMPDU(const uint8_t *mpdu, size_t size)
     if (size <= hdrLen || (qos && (mpdu[24] & 0x80)))
         return false;
     const uint8_t *body = mpdu + hdrLen;
-    const size_t bodyLen = size - hdrLen;
+    size_t bodyLen = size - hdrLen;
+    unwrapLengthPrefixedSNAP(body, bodyLen);
     if (bodyLen >= 16 && matchesBytes8(body, SNAP) && le16(body + 8) == 0x0403)
         return isPTPPayload(be16(body + 14), body + 16, bodyLen - 16, bodyLen - 16);
     if (bodyLen >= 8 && (matchesBytes8(body, LLW_SNAP) || matchesBytes8(body, LLW_APPLE_SNAP)))
@@ -182,6 +199,7 @@ static inline ParseResult parseDataBody(const uint8_t *p, size_t size,
                                        DataView &out)
 {
     if (size < 8) return ParseResult::Malformed;
+    unwrapLengthPrefixedSNAP(p, size);
     if (matchesBytes8(p, SNAP)) {
         if (size < 16) return ParseResult::Malformed;
         // AWDL data headers carry optional metadata bits in bytes 12..13 alongside
