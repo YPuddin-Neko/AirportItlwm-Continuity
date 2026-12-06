@@ -43,10 +43,13 @@ int ItlIwx::awdlMAC(uint32_t action, bool receiveAllData)
         // Firmware AC order is BK, BE, VI, VO; Gen2 reserves FIFO 0 for commands.
         const uint8_t fifos[IWX_AC_NUM] = {IWX_GEN2_EDCA_TX_FIFO_BK,
             IWX_GEN2_EDCA_TX_FIFO_BE, IWX_GEN2_EDCA_TX_FIFO_VI, IWX_GEN2_EDCA_TX_FIFO_VO};
+        const uint16_t cwMin[IWX_AC_NUM] = {15, 15, 7, 3};
+        const uint16_t cwMax[IWX_AC_NUM] = {1023, 1023, 15, 7};
+        const uint8_t aifsn[IWX_AC_NUM] = {7, 3, 2, 2};
         for (unsigned i = 0; i < IWX_AC_NUM; ++i) {
-            cmd.ac[i].cw_min = htole16(15);
-            cmd.ac[i].cw_max = htole16(1023);
-            cmd.ac[i].aifsn = 3;
+            cmd.ac[i].cw_min = htole16(cwMin[i]);
+            cmd.ac[i].cw_max = htole16(cwMax[i]);
+            cmd.ac[i].aifsn = aifsn[i];
             cmd.ac[i].fifos_mask = 1U << fifos[i];
         }
         cmd.p2p_dev.is_disc_extended = 0;
@@ -1596,9 +1599,23 @@ void ItlIwx::serviceAWDLTXBlockAck()
         const uint64_t txNow = awdlRadioNow();
         const uint64_t txIdleUS = awdlRadio.infraRealtimeActive ?
             TXBlockAckQueue::InfraRealtimeIdleRetireUS : TXBlockAckQueue::IdleRetireUS;
+        bool activeRXBA = false;
+        if (owner.station >= BlockAckState::FirstStation &&
+            owner.station < BlockAckState::FirstStation + BlockAckState::PeerCount) {
+            const auto &rxPeer = awdlBA.peers[owner.station - BlockAckState::FirstStation];
+            for (const auto &session : rxPeer.sessions) {
+                if (session.firmware && session.lastDataUS && txNow >= session.lastDataUS &&
+                    txNow - session.lastDataUS < txIdleUS) {
+                    activeRXBA = true;
+                    break;
+                }
+            }
+        }
         if (owner.receiveProbeUntilUS <= txNow &&
             !AirportAWDL::hasRealtimePeerOn(awdlRadio, owner.peer) &&
             !awdlRadio.heavyTransmitActive(txNow) &&
+            !awdlRadio.heavyReceiveActive(txNow) &&
+            !activeRXBA &&
             !awdlPeers.findCached(owner.peer) &&
             owner.idleExpired(txNow, txIdleUS)) {
             owner.releasePeer = true;
@@ -2625,14 +2642,17 @@ int ItlIwx::transmitAWDL(mbuf_t packet, uint64_t token, uint64_t deadlineUS)
         tx.windowEndUS > txNowUS && com.txq[tx.queue].queued < tx.window &&
         awdlTXMcs(txNowUS) != 0;
     const bool ptpQoSBypass = unicastPTP && !peerBAReady;
+    const bool txQueueEmpty = !tx.configured || !com.txq[tx.queue].queued;
     const bool lightRXAckBypass = peerTX && !aggregate && !lowLatency && !unicastPTP &&
         mbuf_len(packet) < AirportAWDL::TXBlockAckQueue::HeavyFrameBytes + 26 &&
         !awdlRadio.heavyTransmitActive(txNowUS) &&
         awdlRadio.lastHeavyRXPayloadUS && txNowUS >= awdlRadio.lastHeavyRXPayloadUS &&
         txNowUS - awdlRadio.lastHeavyRXPayloadUS < 5000000ULL &&
         (tx.phase == AirportAWDL::TXBlockAckQueue::Enabling ||
-         tx.phase == AirportAWDL::TXBlockAckQueue::Retiring);
-    const bool blockAck = peerTX && tx.phase == AirportAWDL::TXBlockAckQueue::Agreed && !ptpQoSBypass;
+         tx.phase == AirportAWDL::TXBlockAckQueue::Retiring ||
+         (tx.phase == AirportAWDL::TXBlockAckQueue::Agreed && txQueueEmpty));
+    const bool blockAck = peerTX && tx.phase == AirportAWDL::TXBlockAckQueue::Agreed &&
+        !ptpQoSBypass && !lightRXAckBypass;
     const uint64_t cookie = tx.cookie, epoch = dmaEpoch;
     if (peerTX && !ptpQoSBypass && !lightRXAckBypass &&
         (tx.phase == AirportAWDL::TXBlockAckQueue::Retiring ||
@@ -2727,7 +2747,8 @@ int ItlIwx::transmitAWDL(mbuf_t packet, uint64_t token, uint64_t deadlineUS)
     if (!error) {
         ++awdlRadio.submitted;
         if (blockAck) tx.lastDataUS = awdlRadioNow();
-        if (data && !lowLatency && !ptpQoSBypass && AirportAWDL::unicastAddress(destination))
+        if (data && !lowLatency && !ptpQoSBypass && !lightRXAckBypass &&
+            AirportAWDL::unicastAddress(destination))
             noteAWDLTXBlockAck(destination, size);
     }
     return error;

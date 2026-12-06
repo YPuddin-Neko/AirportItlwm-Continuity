@@ -113,7 +113,7 @@ int main() {
         i.drain();
     }
 
-    // 4. Agreed phase with Station 4 paused still holds small regular frames.
+    // 4. Agreed phase with Station 4 paused and queued BA traffic still holds regular frames.
     {
         clockUS = 10000000;
         AirportItlwmAWDLInterface i;
@@ -129,6 +129,7 @@ int main() {
         tx.epoch = i.device.dmaEpoch;
         copyAddress(tx.peer, peerAddr);
         i.device.awdlRadio.lastHeavyRXPayloadUS = clockUS - 50000ULL;
+        i.device.com.txq[3].queued = 1;
 
         i.enqueue(sizedIPv6UDP(i.address.octet, peerAddr, 5000, 132, 0xee));
         i.drainPendingData();
@@ -139,6 +140,7 @@ int main() {
         tx.windowEndUS = i.device.awdlRadio.dwell.windowEndUS;
         i.drainPendingData();
         assert(i.device.data == 1 && i.pendingCount == 0);
+        i.device.com.txq[3].queued = 0;
         i.drain();
     }
 

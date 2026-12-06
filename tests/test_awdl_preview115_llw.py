@@ -1,10 +1,9 @@
 """Preview 115 (2.4.0d115) LLW / AWDL protocol & queue regressions (zero HAL/firmware delta vs d113):
-1. FIX-P115-1: Unconditional boot-time clampWidePeerRates = true in serviceUnicast() and
-   sendDueAnnouncements() (even when !llwParamsEnabled, before en1 IEEE80211_S_RUN, and when
-   sync.has20MHz5GHzSlot() == false on [149x16] @ 80 MHz): omits outbound TLV 17 (0xbf VHT80)
-   and clears 0x0042 (HT40 | SGI40) in TLV 7 from T+0 across PSF, auto MIF, immediate MIF, and
-   unicast UMI so peers never latch IO80211Peer +0x1db = 1 during the 10-13 s boot window, while
-   preserving 100% of Mac -> Peer VHT80/MIMO2 TX capabilities from inbound peer advertisements.
+1. FIX-P115-1 (scoped in v2.5.10): clampWidePeerRates in serviceUnicast() and
+   sendDueAnnouncements() omits outbound TLV 17 (0xbf VHT80) and clears 0x0042 (HT40 | SGI40)
+   in TLV 7 across PSF, auto MIF, immediate MIF, and unicast UMI during FaceTime / LLW / RTG /
+   AirPlay realtime sessions or tripped wide circuit breaker while preserving full VHT80/HT40
+   advertisement for discovery, AirDrop, and Sidecar on 80 MHz Ch 149.
 2. FIX-P115-2: SyncEngine::action() rebuilds 11-byte TLV 32 (ChanSeqExtTLV) sub-entries from
    non-zero sync.channels + sync.channelClasses (128 on class 128, operatingClass(c) on class 0)
    instead of stripping TLV 32, preserving header id/mapid/timeBitmapCtrl, emitting at most once
@@ -107,11 +106,11 @@ int main() {
     i.device.awdlRadio.ready = true;
     i.running = true;
 
-    // Simulate T+0 boot BEFORE en1 associates and BEFORE llwParamsEnabled:
-    // Even with all 16 slots at 149 @ 80 MHz (!has20MHz5GHzSlot() && !llwParamsEnabled),
-    // outbound PSF, auto MIF, immediate MIF, and unicast UMI MUST omit TLV 17 and clear 0x0042!
-    i.llwActive = false;
-    i.llwParamsEnabled = false;
+    // Under FaceTime / LLW RTG (llwParamsEnabled or realtimeSessionMask bit 1/2/3),
+    // even with all 16 slots at 149 @ 80 MHz, outbound PSF, auto MIF, immediate MIF,
+    // and unicast UMI omit TLV 17 and clear 0x0042 in TLV 7.
+    i.llwActive = true;
+    i.llwParamsEnabled = true;
     for (unsigned s = 0; s < 16; ++s) {
         i.sync.channels[s] = 149;
         i.sync.channelClasses[s] = 128;

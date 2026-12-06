@@ -210,9 +210,11 @@ struct ItlIwx {
             if(c->action==1) {
                 assert(c->mac_type==6 && c->tsf_id==1 && c->short_slot==0x10);
                 const uint8_t masks[]={2,4,8,16};
+                const uint16_t cwMins[]={15,15,7,3},cwMaxs[]={1023,1023,15,7};
+                const uint8_t aifsns[]={7,3,2,2};
                 for(unsigned i=0;i<4;++i) {
                     assert(c->ac[i].fifos_mask==masks[i]);
-                    assert(c->ac[i].cw_min==15 && c->ac[i].cw_max==1023 && c->ac[i].aifsn==3);
+                    assert(c->ac[i].cw_min==cwMins[i] && c->ac[i].cw_max==cwMaxs[i] && c->ac[i].aifsn==aifsns[i]);
                     assert(!c->ac[i].edca_txop);
                 }
                 const iwx_ac_qos empty={};assert(!memcmp(&c->ac[4],&empty,sizeof(empty)));

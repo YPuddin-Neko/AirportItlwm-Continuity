@@ -1890,14 +1890,22 @@ void AirportItlwmAWDLInterface::serviceTXBlockAck()
                 !self->sync.canSendTo(*peer, now, false, state.listener) || state.channel != local.channel ||
                 !self->radio->awdlChannelAllowed(local.channel, local.widthMHz()) ||
                 state.widthMHz != local.widthMHz()) return 0;
+            const bool hasQueued = state.blockAckTX.configured &&
+                self->radio->com.txq[state.blockAckTX.queue].queued;
+            const bool pureRXBypass = !hasQueued && !state.heavyTransmitActive(now) &&
+                state.lastHeavyRXPayloadUS && now >= state.lastHeavyRXPayloadUS &&
+                now - state.lastHeavyRXPayloadUS < 5000000ULL;
             auto hasPeerTraffic = [&]() -> bool {
                 constexpr unsigned cap = sizeof(self->pending) / sizeof(self->pending[0]);
                 for (unsigned i = 0; i < self->pendingCount; ++i) {
                     const auto &item = self->pending[(self->pendingHead + i) % cap];
                     if (item.lowLatency || item.multicastQueue || !item.packet ||
                         item.epoch != self->radio->dmaEpoch) continue;
+                    const size_t itemLen = mbuf_pkthdr_len(item.packet);
+                    if (pureRXBypass && !item.second && itemLen < TXBlockAckQueue::HeavyFrameBytes)
+                        continue;
                     uint8_t dst[6];
-                    if (mbuf_pkthdr_len(item.packet) >= 14 &&
+                    if (itemLen >= 14 &&
                         !mbuf_copydata(item.packet, 0, sizeof(dst), dst) &&
                         sameAddress(dst, state.blockAckTX.peer))
                         return true;
@@ -1905,16 +1913,17 @@ void AirportItlwmAWDLInterface::serviceTXBlockAck()
                 for (const auto &flight : self->inFlight) {
                     if (!flight.token || flight.entry.lowLatency || flight.entry.group ||
                         !flight.entry.packet || flight.entry.epoch != self->radio->dmaEpoch) continue;
+                    const size_t flightLen = mbuf_pkthdr_len(flight.entry.packet);
+                    if (pureRXBypass && !flight.entry.second && flightLen < TXBlockAckQueue::HeavyFrameBytes)
+                        continue;
                     uint8_t dst[6];
-                    if (mbuf_pkthdr_len(flight.entry.packet) >= 14 &&
+                    if (flightLen >= 14 &&
                         !mbuf_copydata(flight.entry.packet, 0, sizeof(dst), dst) &&
                         sameAddress(dst, state.blockAckTX.peer))
                         return true;
                 }
                 return false;
             };
-            const bool hasQueued = state.blockAckTX.configured &&
-                self->radio->com.txq[state.blockAckTX.queue].queued;
             const bool txIdle = state.blockAckTX.phase == TXBlockAckQueue::Agreed &&
                 !hasQueued && !hasPeerTraffic() &&
                 !(state.blockAckTX.receiveProbeUntilUS > now) &&
@@ -2104,8 +2113,11 @@ IOReturn AirportItlwmAWDLInterface::pullOutputPackets()
                         llwFlows.noteTransmit(header, header + 14, copyLen - 14, false, entry.queuedUS);
                     if (!urgent) {
                         auto &txBA = radio->awdlRadio.blockAckTX;
+                        const bool pureRXSmallAck = AirportAWDL::pureRXSmallAckBypassOn(
+                            *radio, entry.queuedUS, pktLen, TXBlockAckQueue::HeavyFrameBytes);
                         if (txBA.configured && txBA.forPeer(header) && txBA.phase != TXBlockAckQueue::Retiring) {
-                            txBA.lastDataUS = entry.queuedUS;
+                            if (!pureRXSmallAck)
+                                txBA.lastDataUS = entry.queuedUS;
                             if (pktLen >= TXBlockAckQueue::HeavyFrameBytes)
                                 txBA.lastHeavyDataUS = entry.queuedUS;
                         }
@@ -2548,6 +2560,8 @@ void AirportItlwmAWDLInterface::drainPendingData()
                 size < TXBlockAckQueue::HeavyFrameBytes && !state.heavyTransmitActive(now) &&
                 state.lastHeavyRXPayloadUS && now >= state.lastHeavyRXPayloadUS &&
                 now - state.lastHeavyRXPayloadUS < 5000000ULL;
+            const bool lightRXAckBypassAgreed = lightRXAckBypass &&
+                (!tx.configured || !radio->com.txq[tx.queue].queued);
             const bool holdForAnnouncement = !(entry.lowLatency || ptp) && !drainMgmtBusy &&
                 now + drainLeadUS < state.dwell.windowEndUS && (psfDue(now) || broadcastDue(now));
             if (!onChannel() || holdForAnnouncement ||
@@ -2580,7 +2594,7 @@ void AirportItlwmAWDLInterface::drainPendingData()
             const bool peerBAOpen = blockAck && state.listener && tx.configured && tx.enabled &&
                 !tx.paused && tx.windowEndUS > now && radio->com.txq[tx.queue].queued < tx.window;
             const bool ptpBypassBA = ptp && peerTX && !peerBAOpen;
-            const bool useBlockAck = blockAck && !ptpBypassBA;
+            const bool useBlockAck = blockAck && !ptpBypassBA && !lightRXAckBypassAgreed;
             if (useBlockAck && state.listener) {
                 if (!peerBAOpen) return false;
             } else if ((entry.lowLatency || (ptp && (!peerTX || ptpBypassBA))) && state.llwQueueConfigured) {
@@ -2616,6 +2630,20 @@ void AirportItlwmAWDLInterface::drainPendingData()
                 if ((multicast || sameAddress(peer.address, ethernet)) &&
                     sync.canSendTo(peer, now, multicast, state.listener, guardUS)) {
                     if (!multicast) {
+                        if (lightRXAckBypass && !useBlockAck && !llwRealtimeActive &&
+                            peer.haveSequence &&
+                            (state.channel <= 14 ||
+                             (state.infraChannel && state.channel == state.infraChannel))) {
+                            for (unsigned s = 0; s < peer.sequence.count && s < 16; ++s) {
+                                const uint16_t ch = peer.sequence.channel[s];
+                                if (ch > 14 && ch != state.infraChannel &&
+                                    radio->awdlChannelAllowed(ch, 20)) {
+                                    for (unsigned ls = 0; ls < 16; ++ls)
+                                        if (sync.channels[ls] == ch)
+                                            return false;
+                                }
+                            }
+                        }
                         Window local = {}, remote = {};
                         const uint64_t localRemain = !sync.window(now, local) ? 0 :
                             (state.listener ? local.untilChannelChangeUS : local.untilNextEAWUS);
@@ -3125,7 +3153,10 @@ void AirportItlwmAWDLInterface::serviceUnicast()
         mbuf_t packet = awdlPacket(1536);
         if (!packet) continue;
         now = awdlNow();
-        const bool clampWideRates = true;
+        constexpr uint32_t wideClampRealtimeMask = (1U << 1U) | (1U << 2U) | (1U << 3U);
+        const bool clampWideRates = llwParamsEnabled || radio->awdlRadio.llwRealtime ||
+            radio->awdlRadio.wideCircuitTripped() ||
+            (AirportAWDL::realtimeSessionMaskOf(radio->awdlRadio) & wideClampRealtimeMask) != 0;
         const size_t size = eligible(currentPeer()) ? sync.action(static_cast<uint8_t *>(mbuf_data(packet)),
             1536, now, true, entry.payload, entry.size, entry.destination, false, clampWideRates) : 0;
         if (!size) { mbuf_freem(packet); continue; }
@@ -3772,7 +3803,10 @@ void AirportItlwmAWDLInterface::tick()
                     (onceNow ? immediateBroadcast.payload : broadcast.payload);
                 const size_t payloadSize = !nativeMIF ? templateSize :
                     (onceNow ? immediateBroadcast.size : broadcast.size);
-                const bool clampWideRates = true;
+                constexpr uint32_t wideClampRealtimeMask = (1U << 1U) | (1U << 2U) | (1U << 3U);
+                const bool clampWideRates = llwParamsEnabled || radio->awdlRadio.llwRealtime ||
+                    radio->awdlRadio.wideCircuitTripped() ||
+                    (AirportAWDL::realtimeSessionMaskOf(radio->awdlRadio) & wideClampRealtimeMask) != 0;
                 size_t size = announcementWindowOpen() && (mif ? broadcastDue(now) : psfDue(now)) ?
                     sync.action(static_cast<uint8_t *>(mbuf_data(packet)), 1536,
                         now, mif, payload, payloadSize, nullptr, nativeMIF, clampWideRates) : 0;
@@ -3912,6 +3946,8 @@ void AirportItlwmAWDLInterface::tick()
                     size < TXBlockAckQueue::HeavyFrameBytes && !state.heavyTransmitActive(now) &&
                     state.lastHeavyRXPayloadUS && now >= state.lastHeavyRXPayloadUS &&
                     now - state.lastHeavyRXPayloadUS < 5000000ULL;
+                const bool lightRXAckBypassAgreed = lightRXAckBypass &&
+                    (!tx.configured || !radio->com.txq[tx.queue].queued);
                 const bool mgmtBusy = mediaActive(now) && state.queue != IWX_INVALID_QUEUE &&
                     radio->com.txq[state.queue].queued != 0;
                 const bool holdForAnnouncement = !(entry.lowLatency || ptp) && !mgmtBusy &&
@@ -3946,7 +3982,7 @@ void AirportItlwmAWDLInterface::tick()
                 const bool peerBAOpen = blockAck && state.listener && tx.configured && tx.enabled &&
                     !tx.paused && tx.windowEndUS > now && radio->com.txq[tx.queue].queued < tx.window;
                 const bool ptpBypassBA = ptp && peerTX && !peerBAOpen;
-                const bool useBlockAck = blockAck && !ptpBypassBA;
+                const bool useBlockAck = blockAck && !ptpBypassBA && !lightRXAckBypassAgreed;
                 if (useBlockAck && state.listener) {
                     if (!peerBAOpen) return false;
                 } else if ((entry.lowLatency || (ptp && (!peerTX || ptpBypassBA))) && state.llwQueueConfigured) {
@@ -3982,6 +4018,20 @@ void AirportItlwmAWDLInterface::tick()
                     if ((multicast || sameAddress(peer.address, ethernet)) &&
                         sync.canSendTo(peer, now, multicast, state.listener, guardUS)) {
                         if (!multicast) {
+                            if (lightRXAckBypass && !useBlockAck && !llwRealtimeActive &&
+                                peer.haveSequence &&
+                                (state.channel <= 14 ||
+                                 (state.infraChannel && state.channel == state.infraChannel))) {
+                                for (unsigned s = 0; s < peer.sequence.count && s < 16; ++s) {
+                                    const uint16_t ch = peer.sequence.channel[s];
+                                    if (ch > 14 && ch != state.infraChannel &&
+                                        radio->awdlChannelAllowed(ch, 20)) {
+                                        for (unsigned ls = 0; ls < 16; ++ls)
+                                            if (sync.channels[ls] == ch)
+                                                return false;
+                                    }
+                                }
+                            }
                             Window local = {}, remote = {};
                             const uint64_t localRemain = !sync.window(now, local) ? 0 :
                                 (state.listener ? local.untilChannelChangeUS : local.untilNextEAWUS);

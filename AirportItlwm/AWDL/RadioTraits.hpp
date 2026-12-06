@@ -133,6 +133,24 @@ template <typename R>
 inline bool notifyTxFlushed(const R &, void *, uint64_t, long) {
     return false;
 }
+template <typename R>
+inline auto pureRXSmallAckBypass(const R &radio, uint64_t nowUS, size_t pktLen, size_t heavyBytes, int)
+    -> decltype((void)radio.awdlRadio.lastHeavyRXPayloadUS,
+                (void)radio.awdlRadio.heavyTransmitActive(nowUS),
+                (void)radio.com.txq[radio.awdlRadio.blockAckTX.queue].queued,
+                bool()) {
+    const auto &state = radio.awdlRadio;
+    const auto &txBA = state.blockAckTX;
+    const bool recentHeavyRX = state.lastHeavyRXPayloadUS &&
+        nowUS >= state.lastHeavyRXPayloadUS &&
+        nowUS - state.lastHeavyRXPayloadUS < 5000000ULL;
+    return pktLen < heavyBytes && !state.heavyTransmitActive(nowUS) && recentHeavyRX &&
+        (!txBA.configured || !radio.com.txq[txBA.queue].queued);
+}
+template <typename R>
+inline bool pureRXSmallAckBypass(const R &, uint64_t, size_t, size_t, long) {
+    return false;
+}
 }
 
 template <typename R>
@@ -181,6 +199,10 @@ inline bool notifyTxFlushedOn(const R &r, void *receiver, uint64_t token) {
 template <typename R>
 inline bool realtimeOrHeavyMediaActiveOf(const R &r, uint64_t nowUS) {
     return Detail::realtimeOrHeavyMedia(r, nowUS, 0);
+}
+template <typename R>
+inline bool pureRXSmallAckBypassOn(const R &radio, uint64_t nowUS, size_t pktLen, size_t heavyBytes) {
+    return Detail::pureRXSmallAckBypass(radio, nowUS, pktLen, heavyBytes, 0);
 }
 }
 
