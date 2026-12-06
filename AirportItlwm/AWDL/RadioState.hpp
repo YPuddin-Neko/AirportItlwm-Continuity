@@ -24,7 +24,7 @@ struct RadioState {
     bool llwRealtime;
     bool idleUnbound;
     uint32_t realtimeSessionMask;
-    uint8_t realtimePeers[4][6];
+    uint8_t realtimePeers[5][6];
     uint64_t idleEligibleSinceUS, lastIdleProbeUS;
     uint64_t idleUnbinds, idleRebinds;
     uint32_t idleBlockMask;
@@ -54,7 +54,8 @@ struct RadioState {
         IdleBlockHeavyData = 1U << 9,
         IdleBlockRXPayloadCooldown = 1U << 10,
         IdleBlockGrace = 1U << 11,
-        IdleBlockProbe = 1U << 12
+        IdleBlockProbe = 1U << 12,
+        IdleBlockInfraNormal = 1U << 13
     };
     static constexpr uint64_t IdleRXCooldownUS = 5000000ULL;
     static constexpr uint64_t InfraRealtimeLightRXCooldownUS = 2000000ULL;
@@ -123,7 +124,7 @@ struct RadioState {
     }
     void clearRealtimeState() {
         realtimeSessionMask = 0;
-        for (unsigned s = 0; s < 4; ++s)
+        for (unsigned s = 0; s < 5; ++s)
             for (unsigned i = 0; i < 6; ++i) realtimePeers[s][i] = 0;
     }
     static inline bool containsIgnoreCase(const char *haystack, size_t hayLen, const char *needle) {
@@ -156,6 +157,7 @@ struct RadioState {
                  containsIgnoreCase(name, nameLen, "continuity")) slot = 1;
         else if (containsIgnoreCase(name, nameLen, "airplay") ||
                  containsIgnoreCase(name, nameLen, "screen")) slot = 2;
+        else if (containsIgnoreCase(name, nameLen, "airdrop")) slot = 4;
         if (slot < 0) return false;
         const uint32_t active = uint32_t(raw[0xa8]) | (uint32_t(raw[0xa9]) << 8) |
             (uint32_t(raw[0xaa]) << 16) | (uint32_t(raw[0xab]) << 24);
@@ -187,7 +189,7 @@ struct RadioState {
     }
     bool hasRealtimePeer(const uint8_t *addr) const {
         if (!addr || !realtimeSessionMask) return false;
-        for (unsigned slot = 0; slot < 4; ++slot) {
+        for (unsigned slot = 0; slot < 5; ++slot) {
             if (!(realtimeSessionMask & (1U << slot))) continue;
             bool match = true, nonZero = false;
             for (unsigned i = 0; i < 6; ++i) {
@@ -423,7 +425,11 @@ struct RadioState {
                             uint32_t externalBlockMask = 0U,
                             bool transientBroadcast = false) {
         uint32_t mask = externalBlockMask;
-        if (!baseIdleCandidate && !transientBroadcast && !mask)
+        if (infraAssociated && !infraRealtimeActive)
+            mask |= IdleBlockInfraNormal;
+        if (transientBroadcast)
+            mask |= IdleBlockImmediateBroadcast;
+        if (!baseIdleCandidate && !mask)
             mask |= IdleBlockSchedule;
         if (realtimeSessionMask)
             mask |= IdleBlockRealtimeSession;
@@ -435,8 +441,7 @@ struct RadioState {
         if (lastRXPayloadUS && (nowUS < lastRXPayloadUS ||
             nowUS - lastRXPayloadUS < rxCooldownUS))
             mask |= IdleBlockRXPayloadCooldown;
-        const bool hardBlocked = (mask & ~uint32_t(IdleBlockImmediateBroadcast)) != 0U ||
-            (!baseIdleCandidate && !transientBroadcast);
+        const bool hardBlocked = mask != 0U || !baseIdleCandidate;
         if (hardBlocked) {
             idleEligibleSinceUS = 0;
             idleProbeEndUS = 0;
@@ -444,29 +449,23 @@ struct RadioState {
             idleBlockMask = mask;
             return false;
         }
-        const bool associatedIdle = infraAssociated || infraRealtimeActive;
-        if (transientBroadcast) {
-            idleProbeEndUS = 0;
-            idleProbeChannel = 0;
-            idleBlockMask = mask | IdleBlockImmediateBroadcast;
-            return false;
-        }
+        const bool associatedRealtimeIdle = infraAssociated && infraRealtimeActive;
         if (!idleEligibleSinceUS)
             idleEligibleSinceUS = nowUS;
-        const uint64_t graceUS = infraRealtimeActive ? InfraRealtimeIdleGraceUS : 3000000ULL;
+        const uint64_t graceUS = associatedRealtimeIdle ? InfraRealtimeIdleGraceUS : 3000000ULL;
         const bool social5G = windowChannel == 149 || windowChannel == 44;
         const bool social24G = windowChannel == 6;
         const bool socialChannel = social5G || social24G;
         if (nowUS < idleEligibleSinceUS || nowUS - idleEligibleSinceUS < graceUS) {
             idleProbeEndUS = 0;
             idleProbeChannel = 0;
-            if (associatedIdle && windowChannel &&
+            if (associatedRealtimeIdle && windowChannel &&
                 (social5G || !lastIdleProbeUS || lastIdleProbeUS < idleEligibleSinceUS))
                 lastIdleProbeUS = nowUS;
             idleBlockMask = IdleBlockGrace;
             return false;
         }
-        if (!associatedIdle) {
+        if (!associatedRealtimeIdle) {
             idleProbeEndUS = 0;
             idleProbeChannel = 0;
             const bool probeDue = socialChannel &&

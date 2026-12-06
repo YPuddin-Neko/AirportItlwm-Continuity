@@ -29,6 +29,7 @@ struct AirportItlwmSkywalkInterface::CountryUpdate {
     uint64_t generation;
     uint64_t readSerial;
     bool channelComplete;
+    bool directAWDLResync;
 };
 
 void AirportItlwmSkywalkInterface::requestAWDLCountryResync()
@@ -73,6 +74,7 @@ void AirportItlwmSkywalkInterface::deferWCLCountryUpdate(bool channelComplete, b
     }
     update->readSerial = wclChannelReadSerial;
     update->channelComplete = channelComplete;
+    update->directAWDLResync = force && !channelComplete;
     retain();
     instance->retain();
     update->gate->retain();
@@ -105,8 +107,38 @@ IOReturn AirportItlwmSkywalkInterface::wclCountryUpdateGated(
         return kIOReturnNotPermitted;
     if (!update->channelComplete) {
         update->interface->wclCountryReloadPending = update->generation;
-        AirportWCL::countryDeduplicatorFor(update->interface).noteWCLPosted();
+        auto &dedup = AirportWCL::countryDeduplicatorFor(update->interface);
+#if __IO80211_TARGET == __MAC_15_2
+        apple80211_country_code_data preCountry = {};
+        const bool alreadyServed = AirportWCL::isDirectAWDLResync(update) &&
+            update->controller->getCOUNTRY_CODE(
+                static_cast<OSObject *>(update->interface), &preCountry) == kIOReturnSuccess &&
+            dedup.hasServedCountry(reinterpret_cast<const char *>(preCountry.cc));
+#endif
+        dedup.noteWCLPosted();
         update->interface->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, nullptr, 0, true);
+#if __IO80211_TARGET == __MAC_15_2
+        if (alreadyServed &&
+            !update->interface->wclStopping &&
+            update->generation == update->interface->wclCountryGeneration &&
+            update->interface->wclCountryReloadPending == update->generation &&
+            update->readSerial == update->interface->wclChannelReadSerial) {
+            update->interface->wclCountryReloadPending = 0;
+            auto awdl = update->controller->awdlInterface;
+            if (awdl) {
+                awdl->retain();
+                awdl->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, nullptr, 0, false);
+                if (!update->interface->wclStopping &&
+                    update->generation == update->interface->wclCountryGeneration &&
+                    update->controller->awdlInterface == awdl) {
+                    awdl->postMessage(AirportWCL::ChannelSpecQueryCompleted, nullptr, 0, false);
+                    AirportWCL::noteAWDLCountryDeliveredOn(
+                        awdl, reinterpret_cast<const char *>(preCountry.cc));
+                }
+                awdl->release();
+            }
+        }
+#endif
     } else if (update->generation == update->interface->wclCountryReloadPending &&
                update->readSerial == update->interface->wclChannelReadSerial) {
         // WCL commits its channel cache after IOC449 returns. This deferred
@@ -1541,9 +1573,12 @@ IOReturn AirportItlwmSkywalkInterface::getWCL_CHANNELS_INFO(apple80211ChannelInf
             entry.flags |= 4;
     }
     apple80211_country_code_data country = {};
-    if (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess)
-        memcpy(info->country, country.cc, 3);
+    const char *rawCC =
+        (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess) ?
+        reinterpret_cast<const char *>(country.cc) : nullptr;
+    AirportWCL::CountryDeduplicator::normalizeWCLCountry(rawCC, info->country);
     if (info->count) {
+        AirportWCL::countryDeduplicatorFor(this).noteChannelsServed(info->country);
         ++wclChannelReadSerial;
         if (wclCountryReloadPending == wclCountryGeneration && wclCountryReloadPending)
             deferWCLCountryUpdate(true);
@@ -1594,8 +1629,12 @@ IOReturn AirportItlwmSkywalkInterface::copyWCLChannels(void *data)
 #endif
     }
     apple80211_country_code_data country = {};
-    if (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess)
-        memcpy(info->country, country.cc, sizeof(country.cc));
+    const char *rawCC =
+        (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess) ?
+        reinterpret_cast<const char *>(country.cc) : nullptr;
+    uint8_t normCC[3] = {};
+    AirportWCL::CountryDeduplicator::normalizeWCLCountry(rawCC, normCC);
+    memcpy(info->country, normCC, sizeof(normCC));
     return info->count ? kIOReturnSuccess : kIOReturnNotReady;
 }
 

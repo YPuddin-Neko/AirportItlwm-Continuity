@@ -229,6 +229,7 @@ struct AirportItlwmSkywalkInterface : OSObject {
         uint64_t generation;
         uint64_t readSerial;
         bool channelComplete;
+        bool directAWDLResync;
     };
     unsigned refs = 1;
     HalService hal;
@@ -313,11 +314,18 @@ int main() {
     s.hal.ic.ic_chan_active[149] = true;
     s.hal.ic.ic_channels[149].five = true;
 
-    // 1. Cold boot in world '00': DriverAvailable(true) does NOT emit country resync.
+    // 1. Cold boot in world '00': DriverAvailable(true) does NOT emit country resync,
+    //    AND getWCL_CHANNELS_INFO normalizes '00' -> 'ZZ' (never emitting Intel '00' to WCL/AWDL!).
     s.handleWCLEvent(IEEE80211_EVT_DRIVER_READY, nullptr);
     drainCalls();
     assert(s.netIfMessages.empty());
     assert(s.owner.awdlObj.events.empty());
+    {
+        AirportWCL::ChannelInfo bootInfo = {};
+        assert(s.getWCL_CHANNELS_INFO(reinterpret_cast<apple80211ChannelInfo *>(&bootInfo)) == kIOReturnSuccess);
+        assert(bootInfo.country[0] == 'Z' && bootInfo.country[1] == 'Z' && bootInfo.country[2] == '\0');
+        assert(!AirportWCL::countryDeduplicatorFor(&s).hasServedCountry("CN"));
+    }
 
     // 2. MAC-reconfig reset race:
     //    DRIVER_RESET_BEGIN -> iwx_init_regulatory restores 'CN' BEFORE DRIVER_READY ->
@@ -404,6 +412,29 @@ int main() {
     assert(s.owner.awdlObj.tracker.notifiedCountry[0] == 'C' &&
            s.owner.awdlObj.tracker.notifiedCountry[1] == 'N' &&
            s.owner.awdlObj.tracker.notifiedEpoch == s.owner.awdlObj.tracker.enableEpoch);
+
+    // 5. FIX-257-AWDL-COUNTRY-ZZ directAWDLResync: when WCL already served 'CN' and skips
+    //    re-querying IOC 449 on duplicate COUNTRY_CODE_CHANGED (autoReloadOn11=false),
+    //    requestAWDLCountryResync() STILL delivers [11, 224] directly to AWDL once!
+    s.autoReloadOn11 = false;
+    s.owner.awdlObj.events.clear();
+    s.owner.awdlObj.tracker.noteEnableTransition();
+    s.requestAWDLCountryResync();
+    drainCalls();
+    assert((s.owner.awdlObj.events == std::vector<unsigned>{
+        APPLE80211_M_COUNTRY_CODE_CHANGED, AirportWCL::ChannelSpecQueryCompleted}));
+    assert(s.wclCountryReloadPending == 0);
+    assert(s.owner.awdlObj.tracker.notifiedEpoch == s.owner.awdlObj.tracker.enableEpoch);
+    // A subsequent IOC 449 does NOT double-deliver AWDL events since wclCountryReloadPending == 0:
+    s.owner.awdlObj.events.clear();
+    {
+        AirportWCL::ChannelInfo postInfo = {};
+        assert(s.getWCL_CHANNELS_INFO(reinterpret_cast<apple80211ChannelInfo *>(&postInfo)) == kIOReturnSuccess);
+        assert(postInfo.country[0] == 'C' && postInfo.country[1] == 'N');
+        drainCalls();
+        assert(s.owner.awdlObj.events.empty());
+    }
+    s.autoReloadOn11 = true;
 
     assert(s.refs == 1 && s.owner.refs == 1 && s.owner.wq.refs == 1 && gGate.refs == 1 && s.owner.awdlObj.refs == 1);
     return 0;
@@ -796,25 +827,22 @@ int main() {
     def test_v256_fix_infra_ul_classify_tids_byte_cnt_and_tx_ba_stall_watchdog(self):
         classify_src = definition("itl80211/openbsd/net80211/ieee80211_output.c", "ieee80211_classify")
         trigger_src = definition("itl80211/openbsd/net80211/ieee80211_node.c", "ieee80211_node_trigger_addba_req")
+        node_c = (ROOT / "itl80211/openbsd/net80211/ieee80211_node.c").read_text()
+        iwx_cpp = (ROOT / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
+        iwx_hpp = (ROOT / "itlwm/hal_iwx/ItlIwx.hpp").read_text()
         tx_src = definition("itlwm/hal_iwx/ItlIwx.cpp", "ItlIwx::iwx_tx")
-        self.assertIn("const uint16_t byteCount = rawQueue < 0 ? uint16_t(totlen + (hwCcmp ? 16U : 0U) + 4U) : uint16_t(totlen);", tx_src)
-        self.assertIn("iwx_tx_update_byte_tbl(sc, ring, idx, byteCount, num_tbs);", tx_src)
+        attach_src = definition("itlwm/hal_iwx/ItlIwx.cpp", "ItlIwx::iwx_attach")
+        add_sta_src = definition("itlwm/hal_iwx/ItlIwx.cpp", "ItlIwx::iwx_add_sta_cmd")
 
-        iwx_defs = "\n\n".join(
-            definition("itlwm/hal_iwx/ItlIwx.cpp", "ItlIwx::" + fn)
-            for fn in (
-                "iwx_tvqm_alloc_txq",
-                "iwx_free_sta_tx_queues",
-                "iwx_tx_ring_set_ba_marks",
-                "iwx_tx_ring_reset_marks",
-                "iwx_sta_tx_agg",
-                "iwx_check_tx_ba_stalls",
-                "iwx_ba_task",
-                "iwx_ampdu_tx_prepare",
-                "iwx_ampdu_tx_start",
-                "iwx_ampdu_tx_stop",
-            )
-        )
+        # FIX-257-INFRA-SPEED invariants: keep ieee80211_node.c memset/8-TID fix & ieee80211_classify
+        # real TIDs, and enforce Station 0 singleton TVQM (no hardware TX A-MPDU under QuZ no-IV CCMP).
+        self.assertIn("for (i = 0; i < nitems(ni->ni_addba_req_intval); i++)", node_c)
+        self.assertIn("IEEE80211_C_TX_AMPDU_SETUP_IN_HW", attach_src)
+        self.assertIn("add_sta_cmd.tid_disable_tx = htole16(0xffffU);", add_sta_src)
+        self.assertIn("iwx_tx_update_byte_tbl(sc, ring, idx, totlen, num_tbs);", tx_src)
+        self.assertNotIn("AIRPORT_HAVE_STA0_TX_AGG", iwx_hpp)
+        self.assertNotIn("iwx_sta_tx_agg", iwx_cpp)
+
         harness = r"""
 #include <algorithm>
 #include <cassert>
@@ -823,29 +851,9 @@ int main() {
 #include <cstring>
 #include <vector>
 
-#define AIRPORT_HAVE_STA0_TX_AGG 1
-#define IWX_STA_TX_AGG_SUPPORT 1
-#define XYLog(...) ((void)0)
-#define DPRINTF(x) ((void)0)
-#define DEVNAME(sc) "iwx0"
-#define htole16(x) uint16_t(x)
-#define htole32(x) uint32_t(x)
-#define le16toh(x) uint16_t(x)
-#define le32toh(x) uint32_t(x)
-#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define nitems(a) (sizeof(a) / sizeof((a)[0]))
-#define MIN(a, b) ((a) < (b) ? (a) : (b))
-#define min(a, b) ((a) < (b) ? (a) : (b))
-#define container_of(p, t, m) reinterpret_cast<t *>(reinterpret_cast<uint8_t *>(p) - offsetof(t, m))
-#define IC2IFP(ic) (&(ic)->ic_if)
-
 using u_int8_t = uint8_t;
 using u_int16_t = uint16_t;
-using u8 = uint8_t;
-using __le16 = uint16_t;
-using __le32 = uint32_t;
-using IOReturn = int;
-struct OSObject {};
 
 enum {
     EDCA_AC_BE = 0,
@@ -859,26 +867,12 @@ enum {
     IPTOS_PREC_INTERNETCONTROL = 0xc0,
     IPTOS_PREC_NETCONTROL = 0xe0,
     IEEE80211_F_QOS = 1 << 0,
-    IEEE80211_M_STA = 1,
-    IEEE80211_S_RUN = 4,
-    IEEE80211_BA_MAX_WINSZ = 64,
-    IEEE80211_BA_INIT = 0,
-    IEEE80211_BA_REQUESTED = 1,
-    IEEE80211_BA_AGREED = 2,
-    IEEE80211_CATEG_BA = 3,
-    IEEE80211_ACTION_ADDBA_REQ = 0,
-    IEEE80211_ACTION_DELBA = 2,
-    IEEE80211_REASON_TIMEOUT = 39,
-    IEEE80211_REASON_UNSPECIFIED = 1,
-    IEEE80211_STATUS_UNSPECIFIED = 1,
-    kIOReturnSuccess = 0
+    IEEE80211_BA_INIT = 0
 };
 
 using caddr_t = char *;
 static int splnet() { return 1; }
 static void splx(int) {}
-
-// FIRMWARE
 
 struct ether_header { uint8_t ether_dhost[6], ether_shost[6]; uint16_t ether_type; };
 struct ip { uint8_t ip_hl:4, ip_v:4; uint8_t ip_tos; };
@@ -894,9 +888,7 @@ static uint32_t swap32(uint32_t v) {
 #define ntohl(x) swap32(x)
 #endif
 
-struct Mbuf {
-    std::vector<uint8_t> bytes;
-};
+struct Mbuf { std::vector<uint8_t> bytes; };
 using mbuf_t = Mbuf *;
 static size_t mbuf_len(mbuf_t m) { return m->bytes.size(); }
 static int mbuf_copydata(mbuf_t m, size_t off, size_t len, caddr_t dst) {
@@ -906,16 +898,8 @@ static int mbuf_copydata(mbuf_t m, size_t off, size_t len, caddr_t dst) {
 }
 #define mtod(m, t) reinterpret_cast<t>((m)->bytes.data())
 
-struct CTimeout {
-    uint64_t deadlineMS = 0;
-    bool pending = false;
-};
+struct CTimeout { uint64_t deadlineMS = 0; bool pending = false; };
 static uint64_t nowMS = 1000;
-static void getmicrouptime(struct timeval *tv) {
-    tv->tv_sec = long(nowMS / 1000ULL);
-    tv->tv_usec = int((nowMS % 1000ULL) * 1000ULL);
-}
-static void timeout_del(CTimeout **t) { if (*t) (*t)->pending = false; }
 static bool timeout_pending(CTimeout **t) { return *t && (*t)->pending; }
 static int timeout_add_msec(CTimeout **t, int ms) {
     if (!*t) *t = new CTimeout;
@@ -925,163 +909,14 @@ static int timeout_add_msec(CTimeout **t, int ms) {
 }
 static int timeout_add_sec(CTimeout **t, int sec) { return timeout_add_msec(t, sec * 1000); }
 
-struct ieee80211_node;
-struct ieee80211com;
-struct ieee80211_tx_ba {
-    ieee80211_node *ba_ni = nullptr;
-    int ba_state = IEEE80211_BA_INIT;
-    uint8_t ba_token = 0;
-    int ba_timeout_val = 0;
-    CTimeout *ba_to = nullptr;
-    uint16_t ba_winsize = 64, ba_winstart = 0, ba_winend = 0, ba_params = 0;
-};
-struct ieee80211_rx_ba {
-    ieee80211_node *ba_ni = nullptr;
-    int ba_state = IEEE80211_BA_INIT;
-    int ba_timeout_val = 0;
-    uint16_t ba_winsize = 0, ba_winstart = 0;
-    CTimeout *ba_to = nullptr, *ba_gap_to = nullptr;
-};
+struct ieee80211com { uint32_t ic_flags = IEEE80211_F_QOS; };
+struct ieee80211_tx_ba { int ba_state = IEEE80211_BA_INIT; };
 struct ieee80211_node {
     ieee80211com *ni_ic = nullptr;
-    uint16_t ni_qos_txseqs[16] = {};
     int ni_addba_req_intval[16] = {1, 1, 1, 1, 1, 1, 1, 1};
     CTimeout *ni_addba_req_to[16] = {};
     ieee80211_tx_ba ni_tx_ba[16] = {};
-    ieee80211_rx_ba ni_rx_ba[16] = {};
-};
-struct _ifnet { void *if_softc = nullptr; };
-struct ieee80211com {
-    _ifnet ic_if;
-    void *ic_softc = nullptr;
-    uint32_t ic_flags = IEEE80211_F_QOS;
-    int ic_opmode = IEEE80211_M_STA;
-    int ic_state = IEEE80211_S_RUN;
-    ieee80211_node *ic_bss = nullptr;
-    struct { unsigned is_ht_tx_ba_agreements = 0; } ic_stats;
-};
-struct iwx_node {
-    ieee80211_node in_ni;
-    uint32_t in_id = 0, in_color = 1;
-};
-struct task {};
-static int systq_dummy = 0;
-static int *systq = &systq_dummy;
-
-struct iwx_tid_data {
-    uint16_t seq_number, next_reclaimed, qid, ssn, next_ssn;
-    uint8_t agg_awaiting_resp;
-    uint64_t agg_progress_us;
-};
-struct iwx_ba_task_data { uint32_t start_tidmask, enable_tidmask, stop_tidmask, fallback_tidmask; };
-struct iwx_tx_ring {
-    unsigned ring_count = 0;
-    int qid = IWX_INVALID_QUEUE, cur = 0, tail = 0, queued = 0;
-    int low_mark = 192, hi_mark = 224;
-    bool dynamicallyAllocated = false;
-};
-struct IwxTxQueueSetup { uint32_t writePointer = 0; };
-struct iwx_softc {
-    ieee80211com sc_ic;
-    int sc_generation = 1;
-    int sc_device_family = IWX_DEVICE_FAMILY_22000;
-    uint32_t sc_flags = IWX_FLAG_STA_ACTIVE;
-    int ns_nstate = IEEE80211_S_RUN;
-    int first_data_qid = 1;
-    unsigned sc_rx_ba_sessions = 0;
-    task ba_task;
-    iwx_ba_task_data ba_rx = {}, ba_tx = {};
-    iwx_tid_data sc_tid_data[IWX_MAX_TID_COUNT + 1] = {};
-    uint16_t sc_tx_agg_tidmask = 0;
-    uint16_t sc_tx_agg_fallback_tidmask = 0;
-    uint32_t sc_tx_agg_stall_fallbacks = 0;
-    iwx_tx_ring txq[31] = {};
-};
-
-static unsigned gAccepts = 0, gRefuses = 0, gDelbas = 0, gAddbaReqs = 0;
-static void ieee80211_addba_resp_accept(ieee80211com *, ieee80211_node *ni, uint8_t tid) {
-    ++gAccepts;
-    ni->ni_tx_ba[tid].ba_state = IEEE80211_BA_AGREED;
-}
-static void ieee80211_addba_resp_refuse(ieee80211com *, ieee80211_node *ni, uint8_t tid, uint16_t) {
-    ++gRefuses;
-    ni->ni_tx_ba[tid].ba_state = IEEE80211_BA_INIT;
-}
-static void ieee80211_delba_request(ieee80211com *, ieee80211_node *ni, uint16_t, uint8_t, uint8_t tid) {
-    ++gDelbas;
-    ni->ni_tx_ba[tid].ba_state = IEEE80211_BA_INIT;
-}
-static int IEEE80211_SEND_ACTION(ieee80211com *, ieee80211_node *, int, int action, int) {
-    if (action == IEEE80211_ACTION_ADDBA_REQ) ++gAddbaReqs;
-    return 0;
-}
-
-struct Loop { bool inGate() const { return true; } };
-struct Gate {
-    IOReturn runAction(IOReturn (*fn)(OSObject *, void *, void *, void *, void *), void *arg) {
-        return fn(nullptr, arg, nullptr, nullptr, nullptr);
-    }
-};
-
-struct ItlIwx {
-    iwx_softc com = {};
-    iwx_node bss = {};
-    Loop loop;
-    Gate gate;
-    struct {
-        bool ownsQueue(unsigned) const { return false; }
-        struct { bool ownsQueue(unsigned) const { return false; } } blockAckTX;
-    } awdlRadio;
-    unsigned taskSchedules = 0, tidFlushes = 0;
-    std::vector<struct iwx_add_sta_cmd> addStaCmds;
-
-    ItlIwx() {
-        com.sc_ic.ic_softc = &com;
-        com.sc_ic.ic_if.if_softc = &com;
-        bss.in_ni.ni_ic = &com.sc_ic;
-        com.sc_ic.ic_bss = &bss.in_ni;
-        for (auto &td : com.sc_tid_data) td.qid = IWX_INVALID_QUEUE;
-    }
-    ~ItlIwx() {
-        for (auto *to : bss.in_ni.ni_addba_req_to) delete to;
-        for (auto &ba : bss.in_ni.ni_tx_ba) delete ba.ba_to;
-    }
-
-    Loop *getMainWorkLoop() { return &loop; }
-    Gate *getMainCommandGate() { return &gate; }
-    int iwx_nic_lock(iwx_softc *) { return 1; }
-    void iwx_nic_unlock(iwx_softc *) {}
-    void iwx_add_task(iwx_softc *, int *, task *) { ++taskSchedules; }
-    int iwx_sta_rx_agg(iwx_softc *, ieee80211_node *, uint8_t, uint16_t, uint16_t, int, int) { return 0; }
-    int iwx_flush_sta_tids(iwx_softc *, uint8_t, uint16_t) { ++tidFlushes; return 0; }
-    void iwx_clear_oactive(iwx_softc *, iwx_tx_ring *) {}
-    void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *r) { r->queued = r->cur = r->tail = 0; }
-    void iwx_free_tx_ring(iwx_softc *, iwx_tx_ring *r) { r->dynamicallyAllocated = false; r->ring_count = 0; r->qid = IWX_INVALID_QUEUE; }
-    int iwx_tvqm_enable_txq(iwx_softc *sc, int, int, uint32_t size, uint8_t, IwxTxQueueSetup *res) {
-        const int q = 5;
-        sc->txq[q].qid = q;
-        sc->txq[q].ring_count = size;
-        sc->txq[q].dynamicallyAllocated = true;
-        if (res) res->writePointer = 0;
-        return q;
-    }
-    int iwx_send_cmd_pdu_status(iwx_softc *, uint32_t id, uint16_t len, const void *data, uint32_t *status) {
-        assert(id == IWX_ADD_STA && len == sizeof(struct iwx_add_sta_cmd));
-        addStaCmds.push_back(*static_cast<const struct iwx_add_sta_cmd *>(data));
-        *status = IWX_ADD_STA_SUCCESS;
-        return 0;
-    }
-
-    int iwx_tvqm_alloc_txq(iwx_softc *, int, int, IwxTxQueueSetup * = nullptr);
-    void iwx_free_sta_tx_queues(iwx_softc *);
-    static void iwx_tx_ring_set_ba_marks(iwx_tx_ring *, uint16_t);
-    static void iwx_tx_ring_reset_marks(iwx_tx_ring *);
-    int iwx_sta_tx_agg(iwx_softc *, ieee80211_node *, uint8_t, bool);
-    void iwx_check_tx_ba_stalls(iwx_softc *, uint64_t);
-    static void iwx_ba_task(void *);
-    static int iwx_ampdu_tx_prepare(ieee80211com *, ieee80211_node *, uint8_t);
-    static int iwx_ampdu_tx_start(ieee80211com *, ieee80211_node *, uint8_t);
-    static void iwx_ampdu_tx_stop(ieee80211com *, ieee80211_node *, uint8_t);
+    ~ieee80211_node() { for (auto *to : ni_addba_req_to) delete to; }
 };
 
 // PRODUCTION
@@ -1109,96 +944,40 @@ static Mbuf makeIPv6(uint8_t tc) {
 }
 
 int main() {
-    ItlIwx d;
-    auto *ic = &d.com.sc_ic;
-    auto *ni = &d.bss.in_ni;
+    ieee80211com ic;
+    ieee80211_node ni;
+    ni.ni_ic = &ic;
 
     // 1. ieee80211_classify maps DSCP/precedence to real 802.11e TIDs (BE->0, BK->1, VI->4, VO->6):
     {
         auto mBE = makeIPv4(0x00), mBK = makeIPv4(0x20), mVI1 = makeIPv4(0x60), mVI2 = makeIPv4(0x80);
         auto mVO1 = makeIPv4(0xa0), mVO2 = makeIPv4(0xc0), mVO3 = makeIPv4(0xe0);
-        assert(ieee80211_classify(ic, &mBE) == 0);
-        assert(ieee80211_classify(ic, &mBK) == 1);
-        assert(ieee80211_classify(ic, &mVI1) == 4);
-        assert(ieee80211_classify(ic, &mVI2) == 4);
-        assert(ieee80211_classify(ic, &mVO1) == 6);
-        assert(ieee80211_classify(ic, &mVO2) == 6);
-        assert(ieee80211_classify(ic, &mVO3) == 6);
-        // Immediate precedence (0x40) falls through to BE (0):
+        assert(ieee80211_classify(&ic, &mBE) == 0);
+        assert(ieee80211_classify(&ic, &mBK) == 1);
+        assert(ieee80211_classify(&ic, &mVI1) == 4);
+        assert(ieee80211_classify(&ic, &mVI2) == 4);
+        assert(ieee80211_classify(&ic, &mVO1) == 6);
+        assert(ieee80211_classify(&ic, &mVO2) == 6);
+        assert(ieee80211_classify(&ic, &mVO3) == 6);
         auto mImm = makeIPv4(0x40);
-        assert(ieee80211_classify(ic, &mImm) == 0);
-        // Non-IPv4 returns BE (0):
+        assert(ieee80211_classify(&ic, &mImm) == 0);
         auto m6BK = makeIPv6(0x20);
-        assert(ieee80211_classify(ic, &m6BK) == 0);
+        assert(ieee80211_classify(&ic, &m6BK) == 0);
     }
 
     // 2. 8-TID ADDBA trigger bounds (0..7 work, out-of-range safely ignored):
     for (int tid = 0; tid < 8; ++tid) {
-        ieee80211_node_trigger_addba_req(ni, tid);
-        assert(timeout_pending(&ni->ni_addba_req_to[tid]));
+        ieee80211_node_trigger_addba_req(&ni, tid);
+        assert(timeout_pending(&ni.ni_addba_req_to[tid]));
     }
-    ieee80211_node_trigger_addba_req(ni, -1);
-    ieee80211_node_trigger_addba_req(ni, 8);
-    ieee80211_node_trigger_addba_req(ni, 15);
-
-    // 3. BA window marks helper:
-    {
-        iwx_tx_ring r;
-        r.ring_count = 256;
-        ItlIwx::iwx_tx_ring_set_ba_marks(&r, 64);
-        assert(r.hi_mark == 56 && r.low_mark == 40);
-        ItlIwx::iwx_tx_ring_set_ba_marks(&r, 32);
-        assert(r.hi_mark == 24 && r.low_mark == 18);
-        ItlIwx::iwx_tx_ring_reset_marks(&r);
-        assert(r.hi_mark == 224 && r.low_mark == 192);
-    }
-
-    // 4. Station 0 TX BA 1.5 s stall watchdog -> transparent singleton fallback!
-    ni->ni_tx_ba[0].ba_state = IEEE80211_BA_REQUESTED;
-    assert(ItlIwx::iwx_ampdu_tx_prepare(ic, ni, 0) == EBUSY);
-    ItlIwx::iwx_ba_task(&d.com);
-    assert(d.com.sc_tid_data[0].qid == 5 && d.com.sc_tid_data[0].agg_awaiting_resp == 1);
-    assert(ItlIwx::iwx_ampdu_tx_start(ic, ni, 0) == EBUSY);
-    ItlIwx::iwx_ba_task(&d.com);
-    assert(d.com.sc_tx_agg_tidmask == 1 && d.com.txq[5].hi_mark == 56 && d.com.txq[5].low_mark == 40);
-
-    // Simulate queued frames with progress at t=1.0s; at t=2.4s (< 1.5s) NO stall fallback:
-    d.com.txq[5].queued = 8;
-    d.com.sc_tid_data[0].agg_progress_us = 1000000ULL;
-    d.iwx_check_tx_ba_stalls(&d.com, 2400000ULL);
-    assert(d.com.sc_tx_agg_fallback_tidmask == 0 && d.com.sc_tx_agg_stall_fallbacks == 0);
-
-    // At t=2.5s (>= 1.5s stalled): watchdog flags fallback and schedules ba_task!
-    d.iwx_check_tx_ba_stalls(&d.com, 2500000ULL);
-    assert(d.com.sc_tx_agg_fallback_tidmask == 1 && d.com.sc_tx_agg_stall_fallbacks == 1);
-    assert(d.com.ba_tx.fallback_tidmask == 1);
-    ItlIwx::iwx_ba_task(&d.com);
-    assert(d.com.sc_tx_agg_tidmask == 0);
-    assert(d.addStaCmds.back().tid_disable_tx == 0xffff);
-    assert(d.tidFlushes == 1 && gDelbas == 1);
-    assert(d.com.txq[5].hi_mark == 224 && d.com.txq[5].low_mark == 192);
-
-    // Further TX agg attempts on TID 0 transparently stay on singleton TVQM (no OTA ADDBA_REQ,
-    // tid_disable_tx stays 0xffff, ring marks stay 224/192):
-    const unsigned addbaBefore = gAddbaReqs;
-    d.com.txq[5].queued = 0;
-    ni->ni_tx_ba[0].ba_state = IEEE80211_BA_REQUESTED;
-    assert(ItlIwx::iwx_ampdu_tx_prepare(ic, ni, 0) == EBUSY);
-    ItlIwx::iwx_ba_task(&d.com);
-    assert(gAddbaReqs == addbaBefore);
-    assert(d.com.sc_tx_agg_tidmask == 0 && d.com.sc_tid_data[0].agg_awaiting_resp == 0);
-    assert(d.com.txq[5].hi_mark == 224 && d.com.txq[5].low_mark == 192);
-    assert(ni->ni_tx_ba[0].ba_state == IEEE80211_BA_AGREED);
-
-    // Reassoc / queue teardown clears fallback mask cleanly:
-    d.iwx_free_sta_tx_queues(&d.com);
-    assert(d.com.sc_tx_agg_fallback_tidmask == 0 && d.com.ba_tx.fallback_tidmask == 0);
+    ieee80211_node_trigger_addba_req(&ni, -1);
+    ieee80211_node_trigger_addba_req(&ni, 8);
+    ieee80211_node_trigger_addba_req(&ni, 15);
     return 0;
 }
 """
-        prod = "\n\n".join((classify_src, trigger_src, iwx_defs))
-        fw = firmware_declarations(("iwx_add_sta_cmd",), harness + "\n" + prod)
-        self.compile_run(harness.replace("// FIRMWARE", fw).replace("// PRODUCTION", prod))
+        prod = "\n\n".join((classify_src, trigger_src))
+        self.compile_run(harness.replace("// PRODUCTION", prod))
 
     def test_v256_freestanding_kext_abi_zero_cxa_guard(self):
         probe = r"""

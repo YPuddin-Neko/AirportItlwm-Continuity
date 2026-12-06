@@ -31,8 +31,7 @@ class Preview118PhyRegressions(unittest.TestCase):
         iwx_src = (support.ROOT / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
         attach_src = definition("itlwm/hal_iwx/ItlIwx.cpp", "ItlIwx::iwx_attach")
         self.assertNotIn("IEEE80211_C_AMSDU_IN_AMPDU", attach_src)
-        self.assertNotIn("IEEE80211_C_TX_AMPDU_SETUP_IN_HW", attach_src)
-        self.assertIn("iwx_sta_tx_agg", iwx_src)
+        self.assertNotIn("iwx_sta_tx_agg", iwx_src)
 
         alloc_ring_src = definition("itlwm/hal_iwx/ItlIwx.cpp", "ItlIwx::iwx_alloc_tx_ring")
         enable_txq_src = definition("itlwm/hal_iwx/ItlIwx.cpp", "ItlIwx::iwx_tvqm_enable_txq")
@@ -126,7 +125,6 @@ struct iwx_softc {
     int sc_device_family = IWX_DEVICE_FAMILY_22000;
     uint32_t sc_flags = 0;
     uint16_t sc_tx_agg_tidmask = 0x00ff;
-    uint16_t sc_tx_agg_fallback_tidmask = 0;
 };
 
 struct ItlIwx {
@@ -163,12 +161,10 @@ int main() {
         node.in_ni.ni_ampdu_param = cases[i].peerSS;
         // Keep local ic_ampdu_params fixed at 4US to prove peer ni_ampdu_param is used!
         sc.sc_ic.ic_ampdu_params = IEEE80211_AMPDU_PARAM_SS_4;
-        if (i == 1) sc.sc_tx_agg_tidmask = 0x0001;
         assert(hal.iwx_add_sta_cmd(&sc, &node, i > 0 ? 1 : 0) == 0);
         assert(hal.cmds.size() == i + 1);
         const auto &c = hal.cmds.back();
-        const uint16_t expectedTidDisable = (i > 0) ? uint16_t(0xffffU & ~sc.sc_tx_agg_tidmask) : 0xffffU;
-        assert(c.tid_disable_tx == expectedTidDisable);
+        assert(c.tid_disable_tx == 0xffffU);
         assert((c.station_flags & IWX_STA_FLG_FAT_EN_MSK) == cases[i].expectedFat);
         assert((c.station_flags & IWX_STA_FLG_AGG_MPDU_DENS_MSK) == cases[i].expectedDens);
     }

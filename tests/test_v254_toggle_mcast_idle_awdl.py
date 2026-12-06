@@ -946,16 +946,17 @@ int main() {
     def test_v254_fix3_idle_associated_awdl_unbind_all_schedules_watchdog_and_rebind(self):
         tick_src = _awdl_tick_harness(
             r"""
-static void runIdleAssocSchedule(const uint16_t sched[16], bool expectCh6Zero,
-                                 double minUnbindFrac, bool testRebind) {
+static void runIdleAssocRealtimeSchedule(const uint16_t sched[16], bool expectCh6Zero,
+                                         double minUnbindFrac, bool testRebind) {
     clockUS = 20000000ULL;
     AirportItlwmAWDLInterface i;
     i.device.awdlRadio.listener = true;
     i.device.awdlRadio.binding = true;
     i.device.com.ns_nstate = IEEE80211_S_RUN;
     i.device.awdlRadio.infraChannel = 48;
-    // Explicitly keep infraRealtimeActive == false (ordinary idle associated Wi-Fi)!
-    assert(!i.device.awdlRadio.infraRealtimeActive);
+    // Associated idle unbind is strictly gated to active infraRealtimeActive (e.g. AirPlay 2)!
+    i.device.awdlRadio.infraRealtimeActive = true;
+    i.device.awdlRadio.infraRealtimeHoldUntilUS = clockUS + 60000000ULL;
 
     for (unsigned s = 0; s < 16; ++s) {
         i.sync.channels[s] = sched[s];
@@ -976,8 +977,8 @@ static void runIdleAssocSchedule(const uint16_t sched[16], bool expectCh6Zero,
     i.tick();
     assert(i.running);
 
-    // 1. First 2.5s (< 3.0s grace): MUST remain bound with 0 unbinds!
-    const uint64_t graceCheckEndUS = clockUS + 2500000ULL;
+    // 1. First 1.2s (< 1.5s infraRealtime grace): MUST remain bound with 0 unbinds!
+    const uint64_t graceCheckEndUS = clockUS + 1200000ULL;
     while (clockUS < graceCheckEndUS) {
         const uint64_t stepUS = i.scheduler.delayUS ? uint64_t(i.scheduler.delayUS) : 5000ULL;
         clockUS += stepUS;
@@ -986,8 +987,8 @@ static void runIdleAssocSchedule(const uint16_t sched[16], bool expectCh6Zero,
     }
     assert(graceUnbinds == 0);
 
-    // Advance past 3.0s grace into 12s steady-state measurement:
-    const uint64_t steadyStartUS = clockUS + 1200000ULL;
+    // Advance past 1.5s grace into 12s steady-state measurement:
+    const uint64_t steadyStartUS = clockUS + 800000ULL;
     const uint64_t steadyEndUS = steadyStartUS + 12000000ULL;
     uint64_t steadyUnbindUS = 0, steadyBoundUS = 0;
     unsigned ch6Probes = 0, ch149Probes = 0;
@@ -1058,20 +1059,54 @@ static void runIdleAssocSchedule(const uint16_t sched[16], bool expectCh6Zero,
     i.drain();
 }
 
+static void assertNormalAssocStays100PercentBound(const uint16_t sched[16]) {
+    clockUS = 20000000ULL;
+    AirportItlwmAWDLInterface i;
+    i.device.awdlRadio.listener = true;
+    i.device.awdlRadio.binding = true;
+    i.device.com.ns_nstate = IEEE80211_S_RUN;
+    i.device.awdlRadio.infraChannel = 48;
+    // Ordinary associated Wi-Fi (!infraRealtimeActive): Binding 1 MUST stay 100% bound!
+    assert(!i.device.awdlRadio.infraRealtimeActive);
+    for (unsigned s = 0; s < 16; ++s) {
+        i.sync.channels[s] = sched[s];
+        i.sync.channelClasses[s] = 0;
+    }
+    i.sequenceConfigured = true;
+    unsigned unbinds = 0;
+    i.device.onService = [&]() {
+        if (i.device.lastPolicy.unbindIdle) ++unbinds;
+    };
+    i.tick();
+    assert(i.running);
+    for (unsigned step = 0; step < 160; ++step) {
+        clockUS += 65536ULL;
+        i.tick();
+    }
+    assert(unbinds == 0);
+    assert((i.device.awdlRadio.idleBlockMask & RadioState::IdleBlockInfraNormal) != 0);
+    i.drain();
+}
+
 int main() {
-    // 1. Live Infra Priority schedule (dual 5 GHz 149): >=93% unbound, 0 Ch 6 probes, <700ms AW gap:
+    // 1. Live Infra Priority schedule (dual 5 GHz 149):
+    //    - Normal associated (!infraRealtimeActive): 100% bound (0 unbinds, AirDrop discovery intact)!
+    //    - Active infraRealtimeActive (AirPlay 2): >=93% unbound, 0 Ch 6 probes, <700ms AW gap!
     const uint16_t infraPrio[16] = {48, 48, 149, 0, 0, 0, 0, 48, 6, 48, 149, 48, 0, 0, 0, 48};
-    runIdleAssocSchedule(infraPrio, true, 0.93, true);
+    assertNormalAssocStays100PercentBound(infraPrio);
+    runIdleAssocRealtimeSchedule(infraPrio, true, 0.93, true);
 
-    // 2. Live Low Power dual-5G schedule: >=93% unbound, 0 Ch 6 probes, <700ms AW gap:
+    // 2. Live Low Power dual-5G schedule:
     const uint16_t lowPowerDual5G[16] = {48, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0};
-    runIdleAssocSchedule(lowPowerDual5G, true, 0.93, false);
+    assertNormalAssocStays100PercentBound(lowPowerDual5G);
+    runIdleAssocRealtimeSchedule(lowPowerDual5G, true, 0.93, false);
 
-    // 3. Live Low Power single-5G schedule: >=90% unbound, alternates 149 & 6, <700ms AW gap:
+    // 3. Live Low Power single-5G schedule:
     const uint16_t lowPowerSingle5G[16] = {48, 0, 149, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0};
-    runIdleAssocSchedule(lowPowerSingle5G, false, 0.90, false);
+    assertNormalAssocStays100PercentBound(lowPowerSingle5G);
+    runIdleAssocRealtimeSchedule(lowPowerSingle5G, false, 0.90, false);
 
-    // 4. Active AirDrop discovery sequence (0 infra/zero slots): MUST stay 100% bound!
+    // 4. Active AirDrop discovery sequence (0 infra/zero slots): MUST stay 100% bound even during infraRealtimeActive!
     {
         clockUS = 20000000ULL;
         AirportItlwmAWDLInterface i;
@@ -1079,6 +1114,8 @@ int main() {
         i.device.awdlRadio.binding = true;
         i.device.com.ns_nstate = IEEE80211_S_RUN;
         i.device.awdlRadio.infraChannel = 48;
+        i.device.awdlRadio.infraRealtimeActive = true;
+        i.device.awdlRadio.infraRealtimeHoldUntilUS = clockUS + 60000000ULL;
         const uint16_t activeAirDrop[16] = {44, 44, 149, 149, 6, 6, 44, 44,
                                             149, 149, 6, 6, 44, 44, 149, 149};
         for (unsigned s = 0; s < 16; ++s) {

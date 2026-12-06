@@ -198,20 +198,15 @@ int main() {
     i.tick();
     assert(i.running && i.device.awdlRadio.binding);
 
-    // 1. While associated on en1 (ns_nstate == IEEE80211_S_RUN), stays bound during the 3.0s grace
-    //    window (parking 0-slots on en1's infra channel), then unbinds cleanly after 3.0s idle:
+    // 1. While associated on en1 (ns_nstate == IEEE80211_S_RUN), stays bound across > 4s
+    //    and parks all twelve 0-slots per 16-slot cycle on en1's infra channel:
     unbindTicks = boundTicks = parkInfraTicks = 0;
-    for (unsigned step = 0; step < 32; ++step) {
+    for (unsigned step = 0; step < 64; ++step) {
         clockUS += 65536;
         i.tick();
         assert(!i.device.lastPolicy.unbindIdle);
     }
-    assert(unbindTicks == 0 && boundTicks == 32 && parkInfraTicks == 24);
-    for (unsigned step = 0; step < 32; ++step) {
-        clockUS += 65536;
-        i.tick();
-    }
-    assert(unbindTicks > 0);
+    assert(unbindTicks == 0 && boundTicks == 64 && parkInfraTicks == 48);
 
     // 2. When unassociated (ns_nstate != IEEE80211_S_RUN), unbinds after 3.0s zero-peer idle:
     i.device.com.ns_nstate = 0;

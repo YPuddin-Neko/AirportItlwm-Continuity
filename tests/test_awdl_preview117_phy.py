@@ -32,10 +32,6 @@ class Preview117PhyRegressions(unittest.TestCase):
                 "iwx_tvqm_alloc_txq",
                 "iwx_free_sta_tx_queues",
                 "iwx_ba_task",
-                "iwx_tx_ring_set_ba_marks",
-                "iwx_tx_ring_reset_marks",
-                "iwx_sta_tx_agg",
-                "iwx_ampdu_tx_prepare",
                 "iwx_ampdu_tx_start",
                 "iwx_ampdu_tx_stop",
             )
@@ -177,10 +173,6 @@ struct CTimeout {
     bool pending = false;
 };
 static uint64_t nowMS = 1000;
-static void getmicrouptime(struct timeval *tv) {
-    tv->tv_sec = long(nowMS / 1000ULL);
-    tv->tv_usec = int((nowMS % 1000ULL) * 1000ULL);
-}
 static void timeout_set(CTimeout **t, void (*fn)(void *), void *arg) {
     if (!*t) *t = new CTimeout;
     (*t)->fn = fn;
@@ -248,7 +240,7 @@ struct ieee80211com {
     void *ic_softc = nullptr;
     int ic_opmode = IEEE80211_M_STA;
     int ic_state = IEEE80211_S_RUN;
-    uint32_t ic_caps = 0;
+    uint32_t ic_caps = IEEE80211_C_AMSDU_IN_AMPDU | IEEE80211_C_TX_AMPDU_SETUP_IN_HW;
     uint16_t ic_htcaps = 0;
     uint8_t ic_ampdu_params = IEEE80211_AMPDU_PARAM_SS_4;
     uint8_t ic_dialog_token = 1;
@@ -257,7 +249,6 @@ struct ieee80211com {
         unsigned is_ht_tx_ba_agreements = 0;
         unsigned is_ht_tx_ba_timeout = 0;
     } ic_stats;
-    int (*ic_ampdu_tx_prepare)(ieee80211com *, ieee80211_node *, uint8_t) = nullptr;
     int (*ic_ampdu_tx_start)(ieee80211com *, ieee80211_node *, uint8_t) = nullptr;
     void (*ic_ampdu_tx_stop)(ieee80211com *, ieee80211_node *, uint8_t) = nullptr;
     int (*ic_ampdu_rx_stop)(ieee80211com *, ieee80211_node *, uint8_t) = nullptr;
@@ -282,18 +273,15 @@ struct iwx_tid_data {
     uint16_t ssn;
     uint16_t next_ssn;
     uint8_t agg_awaiting_resp;
-    uint64_t agg_progress_us;
 };
 struct iwx_ba_task_data {
     uint32_t start_tidmask;
     uint32_t enable_tidmask;
     uint32_t stop_tidmask;
-    uint32_t fallback_tidmask;
 };
 struct iwx_tx_ring {
     unsigned ring_count = 0;
     int qid = IWX_INVALID_QUEUE, cur = 0, tail = 0, queued = 0;
-    int low_mark = 192, hi_mark = 224;
     bool dynamicallyAllocated = false;
 };
 struct IwxTxQueueSetup {
@@ -311,8 +299,6 @@ struct iwx_softc {
     iwx_ba_task_data ba_rx = {}, ba_tx = {};
     iwx_tid_data sc_tid_data[IWX_MAX_TID_COUNT + 1] = {};
     uint16_t sc_tx_agg_tidmask = 0;
-    uint16_t sc_tx_agg_fallback_tidmask = 0;
-    uint32_t sc_tx_agg_stall_fallbacks = 0;
     iwx_tx_ring txq[31] = {};
 };
 
@@ -349,7 +335,6 @@ struct ItlIwx {
         com.sc_ic.ic_if.if_softc = &com;
         bss.in_ni.ni_ic = &com.sc_ic;
         com.sc_ic.ic_bss = &bss.in_ni;
-        com.sc_ic.ic_ampdu_tx_prepare = &ItlIwx::iwx_ampdu_tx_prepare;
         com.sc_ic.ic_ampdu_tx_start = &ItlIwx::iwx_ampdu_tx_start;
         com.sc_ic.ic_ampdu_tx_stop = &ItlIwx::iwx_ampdu_tx_stop;
         com.sc_ic.ic_send_action = [](ieee80211com *ic, ieee80211_node *ni, int categ, int action, int arg) -> int {
@@ -377,9 +362,6 @@ struct ItlIwx {
     void iwx_add_task(iwx_softc *, int *, task *) { ++taskSchedules; }
     bool iwx_mimo_enabled(iwx_softc *) { return true; }
     int iwx_flush_sta(iwx_softc *, iwx_node *) { return 0; }
-    int iwx_flush_sta_tids(iwx_softc *, uint8_t, uint16_t) { return 0; }
-    void iwx_clear_oactive(iwx_softc *, iwx_tx_ring *) {}
-    static uint64_t awdlRadioNow() { return nowMS * 1000ULL; }
     int iwx_rm_sta_cmd(iwx_softc *sc, iwx_node *) { ++rmStaCalls; sc->sc_flags &= ~IWX_FLAG_STA_ACTIVE; return 0; }
     int iwx_sta_rx_agg(iwx_softc *, ieee80211_node *, uint8_t, uint16_t, uint16_t, int, int) { return 0; }
 
@@ -418,11 +400,7 @@ struct ItlIwx {
     void iwx_free_sta_tx_queues(iwx_softc *);
     int iwx_add_sta_cmd(iwx_softc *, iwx_node *, int);
     int iwx_rm_sta(iwx_softc *, iwx_node *);
-    static void iwx_tx_ring_set_ba_marks(iwx_tx_ring *, uint16_t);
-    static void iwx_tx_ring_reset_marks(iwx_tx_ring *);
-    int iwx_sta_tx_agg(iwx_softc *, ieee80211_node *, uint8_t, bool);
     static void iwx_ba_task(void *);
-    static int iwx_ampdu_tx_prepare(ieee80211com *, ieee80211_node *, uint8_t);
     static int iwx_ampdu_tx_start(ieee80211com *, ieee80211_node *, uint8_t);
     static void iwx_ampdu_tx_stop(ieee80211com *, ieee80211_node *, uint8_t);
 };
@@ -461,9 +439,9 @@ int main() {
     assert(timeout_pending(&ni->ni_addba_req_to[0]));
     assert(ni->ni_addba_req_to[0]->deadlineMS == nowMS + 20);
 
-    // 2. Two-phase Station 0 TX A-MPDU: Phase 1 allocates TVQM qid=5, aligns SSN, and sends
-    //    real OTA ADDBA_REQ while keeping tid_disable_tx == 0xffff; Phase 2 clears bit 0 only
-    //    after AP ADDBA_RESP SUCCESS and bounds hi_mark/low_mark to the negotiated BA window.
+    // 2. Singleton TVQM setup on Station 0: ieee80211_addba_request queues start_tidmask without
+    //    sending OTA ADDBA_REQ; iwx_ba_task allocates TVQM qid=5, keeps tid_disable_tx == 0xffff,
+    //    and locally transitions ba_state -> IEEE80211_BA_AGREED.
     sentActions.clear();
     assert(ieee80211_addba_request(ic, ni, 0, 0) == EBUSY);
     assert(sentActions.empty());
@@ -474,52 +452,32 @@ int main() {
     assert(d.nicLocks == 0);
     assert(d.tvqmAllocCalls == 1);
     assert(d.com.sc_tid_data[0].qid == 5);
-    assert(d.com.sc_tid_data[0].agg_awaiting_resp == 1);
-    assert(d.com.sc_tx_agg_tidmask == 0 && d.addStaCmds.empty());
-    assert(sentActions.size() == 1 && sentActions.back().action == IEEE80211_ACTION_ADDBA_REQ);
-    assert(ni->ni_tx_ba[0].ba_state == IEEE80211_BA_REQUESTED);
-    assert(ni->ni_tx_ba[0].ba_winstart == 0x00fe);
-
-    auto resp = makeAddbaResp(sentActions.back().token, IEEE80211_STATUS_SUCCESS, 0, 64);
-    ieee80211_recv_addba_resp(ic, &resp, ni);
-    assert(d.com.ba_tx.enable_tidmask == 1);
-    ItlIwx::iwx_ba_task(&d.com);
     assert(d.com.sc_tid_data[0].agg_awaiting_resp == 0);
-    assert(d.com.sc_tx_agg_tidmask == 1);
-    assert(d.addStaCmds.size() == 1 && d.addStaCmds.back().tid_disable_tx == 0xfffe);
-    assert(d.com.txq[5].hi_mark == 56 && d.com.txq[5].low_mark == 40);
+    assert(d.com.sc_tx_agg_tidmask == 0 && d.addStaCmds.empty());
+    assert(sentActions.empty());
     assert(ni->ni_tx_ba[0].ba_state == IEEE80211_BA_AGREED);
+    assert(ni->ni_tx_ba[0].ba_winstart == 0x00fe);
     assert(ni->ni_qos_txseqs[0] == 0x00fe);
     assert(ic->ic_stats.is_ht_tx_ba_agreements == 1);
 
-    // 3. Station 0 update=0 resets tid_disable_tx == 0xffff; update=1 preserves ~sc_tx_agg_tidmask.
+    // 3. Station 0 update=0 and update=1 always keep tid_disable_tx == 0xffff.
     d.com.sc_flags &= ~IWX_FLAG_STA_ACTIVE;
     assert(d.iwx_add_sta_cmd(&d.com, &d.bss, 0) == 0);
-    assert(d.addStaCmds.size() == 2 && d.addStaCmds.back().tid_disable_tx == 0xffff);
-    d.com.sc_flags |= IWX_FLAG_STA_ACTIVE;
-    d.com.sc_tx_agg_tidmask = 1;
+    assert(d.addStaCmds.size() == 1 && d.addStaCmds.back().tid_disable_tx == 0xffff);
     assert(d.iwx_add_sta_cmd(&d.com, &d.bss, 1) == 0);
-    assert(d.addStaCmds.size() == 3 && d.addStaCmds.back().tid_disable_tx == 0xfffe);
+    assert(d.addStaCmds.size() == 2 && d.addStaCmds.back().tid_disable_tx == 0xffff);
 
-    // 4. DELBA disables HW agg on TID 0, restores marks, and preserves qid=5 for reuse.
+    // 4. DELBA preserves qid=5 for reuse without reallocating TVQM queues.
     d.com.txq[5].cur = (d.com.txq[5].cur + 4) & (d.com.txq[5].ring_count - 1);
     ieee80211_delba_request(ic, ni, 0, 1, 0);
     assert(ni->ni_tx_ba[0].ba_state == IEEE80211_BA_INIT);
     assert(d.com.sc_tid_data[0].qid == 5);
-    ItlIwx::iwx_ba_task(&d.com);
-    assert(d.com.sc_tx_agg_tidmask == 0);
-    assert(d.addStaCmds.back().tid_disable_tx == 0xffff);
 
-    sentActions.clear();
     assert(ieee80211_addba_request(ic, ni, 999, 0) == EBUSY);
     ItlIwx::iwx_ba_task(&d.com);
     assert(d.tvqmAllocCalls == 1);
-    assert(sentActions.size() == 1 && sentActions.back().action == IEEE80211_ACTION_ADDBA_REQ);
-    auto resp2 = makeAddbaResp(sentActions.back().token, IEEE80211_STATUS_SUCCESS, 0, 64);
-    ieee80211_recv_addba_resp(ic, &resp2, ni);
-    ItlIwx::iwx_ba_task(&d.com);
+    assert(sentActions.empty());
     assert(ni->ni_tx_ba[0].ba_state == IEEE80211_BA_AGREED);
-    assert(d.com.sc_tx_agg_tidmask == 1);
 
     // 5. iwx_rm_sta frees dynamically allocated Station 0 TVQM ring (qid=5 > IWX_QID_MGMT)
     //    while keeping static rings 0..IWX_QID_MGMT intact.

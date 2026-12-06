@@ -208,7 +208,6 @@ public:
     AirportAWDL::RadioState awdlRadio = {};
     AirportAWDL::BlockAckState awdlBA = {};
 #define AIRPORT_HAVE_AWDL_LOCAL_5GHZ 1
-#define AIRPORT_HAVE_STA0_TX_AGG 1
     struct {
         uint16_t channel;
         uint64_t seenUS;
@@ -453,12 +452,6 @@ public:
     static void    iwx_update_chw(struct ieee80211com *);
     int     iwx_sta_rx_agg(struct iwx_softc *, struct ieee80211_node *, uint8_t,
                            uint16_t, uint16_t, int, int);
-    static void iwx_tx_ring_set_ba_marks(struct iwx_tx_ring *, uint16_t);
-    static void iwx_tx_ring_reset_marks(struct iwx_tx_ring *);
-    int     iwx_sta_tx_agg(struct iwx_softc *, struct ieee80211_node *, uint8_t, bool);
-    void    iwx_check_tx_ba_stalls(struct iwx_softc *, uint64_t);
-    static int    iwx_ampdu_tx_prepare(struct ieee80211com *, struct ieee80211_node *,
-            uint8_t);
     static int    iwx_ampdu_tx_start(struct ieee80211com *, struct ieee80211_node *,
             uint8_t);
     static void    iwx_ampdu_tx_stop(struct ieee80211com *, struct ieee80211_node *,

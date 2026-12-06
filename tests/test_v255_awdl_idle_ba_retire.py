@@ -347,6 +347,16 @@ int main() {
         uint16_t svc = 149;
         uint64_t t = 50000000ULL;
         st.infraAssociated = true;
+        st.infraRealtimeActive = false;
+
+        // 0. Ordinary associated Wi-Fi (!infraRealtimeActive) MUST block idle unbind with IdleBlockInfraNormal:
+        svc = 149; pol = {};
+        assert(!st.evaluateIdleUnbind(t, 149, true, pol, svc));
+        assert((st.idleBlockMask & RadioState::IdleBlockInfraNormal) != 0);
+        assert(st.idleEligibleSinceUS == 0);
+
+        // Enable infraRealtimeActive for AirPlay 2 idle-unbind mask tests:
+        st.infraRealtimeActive = true;
 
         // 1. External mask bits propagate accurately:
         svc = 149; pol = {};
@@ -369,12 +379,24 @@ int main() {
         assert(!st.evaluateIdleUnbind(t, 149, false, pol, svc, RadioState::IdleBlockLLW, false));
         assert(st.idleBlockMask == RadioState::IdleBlockLLW);
 
-        // 2. Internal mask bits: realtimeSessionMask, TXBA, HeavyData, RXPayloadCooldown:
-        st.realtimeSessionMask = 1U;
-        svc = 149; pol = {};
-        assert(!st.evaluateIdleUnbind(t, 149, true, pol, svc));
-        assert((st.idleBlockMask & RadioState::IdleBlockRealtimeSession) != 0);
-        st.realtimeSessionMask = 0U;
+        // 2. Internal mask bits: realtimeSessionMask (including "airdrop" slot 4!), TXBA, HeavyData, RXPayloadCooldown:
+        {
+            uint8_t reg[0xac] = {};
+            const uint8_t adPeer[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+            memcpy(reg + 4, adPeer, 6);
+            reg[0x0c] = 7; // strlen("airdrop")
+            memcpy(reg + 0x10, "airdrop", 7);
+            reg[0xa8] = 1; // active
+            assert(st.updateRealtimeRegistration(reg, sizeof(reg)));
+            assert((st.realtimeSessionMask & (1U << 4U)) != 0);
+            assert(st.hasRealtimePeer(adPeer));
+            svc = 149; pol = {};
+            assert(!st.evaluateIdleUnbind(t, 149, true, pol, svc));
+            assert((st.idleBlockMask & RadioState::IdleBlockRealtimeSession) != 0);
+            reg[0xa8] = 0; // inactive
+            assert(st.updateRealtimeRegistration(reg, sizeof(reg)));
+            assert(st.realtimeSessionMask == 0U && !st.hasRealtimePeer(adPeer));
+        }
 
         st.blockAckTX.phase = TXBlockAckQueue::Agreed;
         svc = 149; pol = {};
@@ -382,7 +404,8 @@ int main() {
         assert((st.idleBlockMask & RadioState::IdleBlockTXBA) != 0);
         st.blockAckTX.phase = TXBlockAckQueue::Idle;
 
-        // 3. Light stray RX packet while !infraRealtimeActive keeps full 5.0s cooldown:
+        // 3. Light stray RX packet while disassociated (!infraAssociated && !infraRealtimeActive) keeps full 5.0s cooldown:
+        st.infraAssociated = false;
         st.infraRealtimeActive = false;
         st.lastRXPayloadUS = t;
         st.lastHeavyRXPayloadUS = 0;
@@ -397,6 +420,7 @@ int main() {
         assert(st.idleBlockMask == RadioState::IdleBlockGrace && st.idleEligibleSinceUS == t + 5000000ULL);
 
         // 4. Light stray RX packet while infraRealtimeActive uses shortened 2.0s cooldown:
+        st.infraAssociated = true;
         st.infraRealtimeActive = true;
         st.idleEligibleSinceUS = 0;
         st.lastRXPayloadUS = t;
@@ -433,8 +457,9 @@ int main() {
 
     // Part B: Full AirportItlwmAWDLInterface::tick() test of:
     //   1. peer.lastUnicastDataUS using 2.0s light cooldown under infraRealtimeActive
-    //   2. Repeated 1-shot immediateBroadcast (every 1.0s) preserving idleEligibleSinceUS
-    //      so unbind stays >= 85% with < 700 ms max AVAILABILITY_WINDOW_START gap!
+    //   2. immediateBroadcast (AirDrop discovery) resetting idleEligibleSinceUS so Binding 1 holds
+    //      a full 1.5s bound listen window for peer replies even during infraRealtimeActive, then
+    //      cleanly returning to >= 90% unbind with < 700 ms max AW gap once quiet!
     {
         clockUS = 20000000ULL;
         AirportItlwmAWDLInterface i;
@@ -497,53 +522,61 @@ int main() {
             }
         }
         assert(unboundAfterLight);
-        const uint64_t savedEligibleUS = i.device.awdlRadio.idleEligibleSinceUS;
-        assert(savedEligibleUS > 0);
+        assert(i.device.awdlRadio.idleEligibleSinceUS > 0);
 
-        // Now inject 1-shot immediateBroadcast every 1.0s over 10.0s!
-        // Previously each 1-shot MIF wiped idleEligibleSinceUS=0 and forced a fresh 1.5s grace,
-        // locking Binding 1 bound 100% of the time (0% unbind). Now it rebinds only for the MIF
-        // TX and immediately resumes unbinding (>= 85% unbound, < 700ms max AW gap)!
-        const uint64_t bcastStartUS = clockUS;
-        const uint64_t bcastEndUS = bcastStartUS + 10000000ULL;
-        uint64_t nextOobUS = bcastStartUS + 500000ULL;
-        uint64_t unboundUS = 0, boundUS = 0;
-        uint64_t lastAwStartUS = clockUS, maxAwGapUS = 0;
-        unsigned oobInjected = 0, sawImmBcastMask = 0;
+        // Trigger an AirDrop discovery immediateBroadcast while unbound:
+        // MUST rebind immediately, reset idleEligibleSinceUS=0, and stay 100% bound for the full
+        // 1.5s listen grace window so peer discovery replies arrive!
         auto payload = umiPayload();
         auto oob = broadcastRequest(payload, 0xffffffff, 0);
+        assert(i.configureBroadcast(oob, false) == kIOReturnSuccess);
+        clockUS += 500ULL;
+        peer.lastSeenUS = clockUS;
+        i.tick();
+        assert(!i.device.lastPolicy.unbindIdle && i.device.awdlRadio.binding);
+        assert((i.device.awdlRadio.idleBlockMask & RadioState::IdleBlockImmediateBroadcast) != 0);
+        assert(i.device.awdlRadio.idleEligibleSinceUS == 0);
 
-        while (clockUS < bcastEndUS) {
-            if (clockUS >= nextOobUS && !i.immediateBroadcast.size) {
-                assert(i.configureBroadcast(oob, false) == kIOReturnSuccess);
-                ++oobInjected;
-                nextOobUS = clockUS + 1000000ULL;
-            }
+        // Stay 100% bound during the 1.2s listen window after the broadcast clears:
+        const uint64_t listenStartUS = clockUS;
+        while (clockUS < listenStartUS + 1200000ULL) {
+            clockUS += i.scheduler.delayUS ? uint64_t(i.scheduler.delayUS) : 5000ULL;
+            peer.lastSeenUS = clockUS;
+            i.tick();
+            assert(!i.device.lastPolicy.unbindIdle);
+        }
+
+        // After quiet > 1.5s grace, cleanly returns to >= 90% unbind with < 700 ms max AW gap!
+        const uint64_t quietMeasureStartUS = listenStartUS + 2000000ULL;
+        const uint64_t quietMeasureEndUS = quietMeasureStartUS + 8000000ULL;
+        uint64_t unboundUS = 0, boundUS = 0;
+        uint64_t lastAwStartUS = clockUS, maxAwGapUS = 0;
+        while (clockUS < quietMeasureEndUS) {
             const uint64_t stepUS = i.scheduler.delayUS ? uint64_t(i.scheduler.delayUS) : 5000ULL;
             const uint64_t prevUS = clockUS;
             clockUS += stepUS;
             peer.lastSeenUS = clockUS;
             const size_t msgBefore = i.controller.messages.size();
             i.tick();
-            // idleEligibleSinceUS MUST never be wiped by 1-shot immediateBroadcast!
-            assert(i.device.awdlRadio.idleEligibleSinceUS == savedEligibleUS);
-            if ((i.device.awdlRadio.idleBlockMask & RadioState::IdleBlockImmediateBroadcast) != 0)
-                ++sawImmBcastMask;
-            const uint64_t dt = clockUS - prevUS;
-            if (i.device.lastPolicy.unbindIdle) unboundUS += dt;
-            else boundUS += dt;
-            for (size_t m = msgBefore; m < i.controller.messages.size(); ++m) {
-                if (i.controller.messages[m].type == 41) {
-                    const uint64_t gap = clockUS - lastAwStartUS;
-                    if (gap > maxAwGapUS) maxAwGapUS = gap;
-                    lastAwStartUS = clockUS;
+            if (clockUS >= quietMeasureStartUS) {
+                const uint64_t dt = clockUS - prevUS;
+                if (i.device.lastPolicy.unbindIdle) unboundUS += dt;
+                else boundUS += dt;
+                for (size_t m = msgBefore; m < i.controller.messages.size(); ++m) {
+                    if (i.controller.messages[m].type == 41) {
+                        const uint64_t gap = clockUS - lastAwStartUS;
+                        if (gap > maxAwGapUS) maxAwGapUS = gap;
+                        lastAwStartUS = clockUS;
+                    }
+                }
+            } else {
+                for (size_t m = msgBefore; m < i.controller.messages.size(); ++m) {
+                    if (i.controller.messages[m].type == 41) lastAwStartUS = clockUS;
                 }
             }
         }
         const double unbindFrac = double(unboundUS) / double(unboundUS + boundUS);
-        assert(oobInjected >= 9);
-        assert(sawImmBcastMask >= 9);
-        assert(unbindFrac >= 0.85);
+        assert(unbindFrac >= 0.90);
         assert(maxAwGapUS < 700000ULL);
         i.drain();
     }

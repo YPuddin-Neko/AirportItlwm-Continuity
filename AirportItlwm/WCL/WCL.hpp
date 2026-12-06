@@ -1073,6 +1073,7 @@ struct SplitScanBurst {
 struct CountryDeduplicator {
     char lastEffective[3];
     char lastFirmware[3];
+    char lastServedWCL[3];
     bool valid;
     bool driverReady;
     bool deliveredToWCL;
@@ -1081,6 +1082,7 @@ struct CountryDeduplicator {
     void reset() {
         memset(lastEffective, 0, sizeof(lastEffective));
         memset(lastFirmware, 0, sizeof(lastFirmware));
+        memset(lastServedWCL, 0, sizeof(lastServedWCL));
         valid = false;
         driverReady = false;
         deliveredToWCL = false;
@@ -1094,10 +1096,39 @@ struct CountryDeduplicator {
         lastFirmware[0] = '0';
         lastFirmware[1] = '0';
         lastFirmware[2] = '\0';
+        memset(lastServedWCL, 0, sizeof(lastServedWCL));
         driverReady = false;
         deliveredToWCL = false;
         if (valid && !isWorldCode(lastEffective))
             needsReadyResync = true;
+    }
+
+    void noteChannelsServed(const uint8_t cc[3]) {
+        if (!cc)
+            return;
+        lastServedWCL[0] = static_cast<char>(cc[0]);
+        lastServedWCL[1] = static_cast<char>(cc[1]);
+        lastServedWCL[2] = '\0';
+    }
+
+    bool hasServedCountry(const char *cc) const {
+        return !isWorldCode(cc) &&
+               lastServedWCL[0] == cc[0] &&
+               lastServedWCL[1] == cc[1];
+    }
+
+    static void normalizeWCLCountry(const char *src, uint8_t dst[3]) {
+        // Map unset/world codes (including Intel's "00") to Apple's "ZZ" so
+        // IO80211AWDLPeerManager does not disallow Ch 149 before LAR unlocks.
+        if (isWorldCode(src)) {
+            dst[0] = 'Z';
+            dst[1] = 'Z';
+            dst[2] = '\0';
+            return;
+        }
+        dst[0] = static_cast<uint8_t>(src[0]);
+        dst[1] = static_cast<uint8_t>(src[1]);
+        dst[2] = '\0';
     }
 
     bool noteDriverReady() {
@@ -1275,6 +1306,16 @@ inline auto noteAWDLDriverResetOnControllerImpl(C *controller, Tag1)
 }
 template <typename C>
 inline void noteAWDLDriverResetOnControllerImpl(C *, Tag0) {}
+
+template <typename U>
+inline auto isDirectAWDLResyncImpl(const U *update, Tag1)
+    -> decltype(update->directAWDLResync) {
+    return update && update->directAWDLResync;
+}
+template <typename U>
+inline bool isDirectAWDLResyncImpl(const U *, Tag0) {
+    return false;
+}
 }
 
 template <typename T>
@@ -1293,6 +1334,11 @@ template <typename C>
 inline void noteAWDLDriverResetOnController(C *controller) {
     if (controller)
         Detail::noteAWDLDriverResetOnControllerImpl(controller, Detail::Tag1{});
+}
+
+template <typename U>
+inline bool isDirectAWDLResync(const U *update) {
+    return Detail::isDirectAWDLResyncImpl(update, Detail::Tag1{});
 }
 
 struct SplitScanSlot {
