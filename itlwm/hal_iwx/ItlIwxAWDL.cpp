@@ -651,6 +651,8 @@ int ItlIwx::serviceAWDLListener(uint16_t channel, uint64_t windowEndUS, RadioSta
         }
         if (channel)
             awdlRadio.parkStartUS = 0;
+        if (infraChannel)
+            awdlRadio.infraChannel = uint16_t(infraChannel - com.sc_ic.ic_channels);
         const uint16_t homeChannel = policy.idleHomeChannel ? policy.idleHomeChannel :
             ((policy.parkIdleOnInfra && infraChannel) ? uint16_t(infraChannel - com.sc_ic.ic_channels) : 0);
         tuneChannel = channel ? channel :
@@ -1215,7 +1217,11 @@ int ItlIwx::configureAWDLTXStation(bool enabled, bool paused)
     if (error || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) return error ? error : EIO;
     if (owner.paused != paused) {
         if (paused) ++owner.pauses;
-        else { ++owner.resumes; owner.lastProgressUS = awdlRadioNow(); }
+        else {
+            ++owner.resumes;
+            if (!com.txq[owner.queue].queued)
+                owner.lastProgressUS = awdlRadioNow();
+        }
     }
     owner.enabled = enabled;
     owner.paused = paused;
@@ -1385,6 +1391,13 @@ uint8_t ItlIwx::awdlTXWidth(uint64_t now) const
     AirportAWDL::Window window = {};
     if (awdlRadio.widthMHz != 80 || !peer || !peer->window(now, window) ||
         window.channel != awdlRadio.channel)
+        return 20;
+    const bool receiveHeavyLightTX = !awdlRadio.heavyTransmitActive(now) &&
+        ((awdlRadio.lastHeavyRXPayloadUS && now >= awdlRadio.lastHeavyRXPayloadUS &&
+          now - awdlRadio.lastHeavyRXPayloadUS < 10000000ULL) ||
+         (awdlRadio.blockAckTX.phase == AirportAWDL::TXBlockAckQueue::Agreed &&
+          awdlRadio.blockAckTX.acknowledged > 0));
+    if (receiveHeavyLightTX)
         return 20;
     if (window.widthMHz() == 80)
         return 80;
@@ -1777,12 +1790,18 @@ int ItlIwx::setAWDLTXWindow(uint64_t (*windowEnd)(const void *, uint64_t), const
             !bss || !phy || com.sc_ic.ic_bss != bss || com.sc_ic.ic_state != IEEE80211_S_RUN ||
             com.ns_nstate != IEEE80211_S_RUN || infra->in_phyctxt != phy || phy->channel != channel ||
             IWX_FW_CMD_ID_AND_COLOR(infra->in_id, infra->in_color) != mac) return 0;
-        if (awdlRadio.channel && awdlRadio.channel <= 14) {
-            const uint64_t checkNow = awdlRadioNow();
+        const uint64_t checkNow = awdlRadioNow();
+        const bool holdLightInfra = awdlRadio.channel > 14 && !awdlRadio.llwRealtime &&
+            awdlRadio.infraChannel && awdlRadio.channel == awdlRadio.infraChannel &&
+            !awdlRadio.heavyTransmitActive(checkNow);
+        if (awdlRadio.channel && (awdlRadio.channel <= 14 || holdLightInfra)) {
             const auto *txPeer = awdlPeers.find(owner.peer, checkNow);
             if (txPeer && txPeer->haveSequence) {
-                for (unsigned s = 0; s < txPeer->sequence.count && s < 16; ++s)
-                    if (peerShares5GHz(txPeer->sequence.channel[s], checkNow)) return 0;
+                for (unsigned s = 0; s < txPeer->sequence.count && s < 16; ++s) {
+                    const uint16_t peerCh = txPeer->sequence.channel[s];
+                    if (peerCh != awdlRadio.channel && peerShares5GHz(peerCh, checkNow))
+                        return 0;
+                }
             }
         }
         return owner.phase == TXBlockAckQueue::Agreed && windowEnd && awdlRadio.ready &&
@@ -1851,7 +1870,8 @@ int ItlIwx::setAWDLTXWindow(uint64_t (*windowEnd)(const void *, uint64_t), const
     if (!error && end && owner.paused) {
         error = configureAWDLTXStation(true, false);
         if (epoch != dmaEpoch || cookie != owner.cookie) return ENXIO;
-        if (!error && !owner.paused) owner.lastProgressUS = awdlRadioNow();
+        if (!error && !owner.paused && !com.txq[owner.queue].queued)
+            owner.lastProgressUS = awdlRadioNow();
     }
     if (!error) {
         end = mcs && ratesCurrent() ? deadline() : 0;
@@ -2599,15 +2619,24 @@ int ItlIwx::transmitAWDL(mbuf_t packet, uint64_t token, uint64_t deadlineUS)
     auto &tx = awdlRadio.blockAckTX;
     const bool data = bytes[0] == 8 || aggregate || lowLatencyQoS || ptpQoS;
     const bool peerTX = data && !lowLatency && tx.forPeer(bytes + 4);
+    const uint64_t txNowUS = awdlRadioNow();
     const bool peerBAReady = peerTX && tx.phase == AirportAWDL::TXBlockAckQueue::Agreed &&
         token && tx.configured && tx.enabled && !tx.paused &&
-        tx.windowEndUS > awdlRadioNow() && com.txq[tx.queue].queued < tx.window &&
-        awdlTXMcs(awdlRadioNow()) != 0;
+        tx.windowEndUS > txNowUS && com.txq[tx.queue].queued < tx.window &&
+        awdlTXMcs(txNowUS) != 0;
     const bool ptpQoSBypass = unicastPTP && !peerBAReady;
+    const bool lightRXAckBypass = peerTX && !aggregate && !lowLatency && !unicastPTP &&
+        mbuf_len(packet) < AirportAWDL::TXBlockAckQueue::HeavyFrameBytes + 26 &&
+        !awdlRadio.heavyTransmitActive(txNowUS) &&
+        awdlRadio.lastHeavyRXPayloadUS && txNowUS >= awdlRadio.lastHeavyRXPayloadUS &&
+        txNowUS - awdlRadio.lastHeavyRXPayloadUS < 5000000ULL &&
+        (tx.phase == AirportAWDL::TXBlockAckQueue::Enabling ||
+         tx.phase == AirportAWDL::TXBlockAckQueue::Retiring);
     const bool blockAck = peerTX && tx.phase == AirportAWDL::TXBlockAckQueue::Agreed && !ptpQoSBypass;
     const uint64_t cookie = tx.cookie, epoch = dmaEpoch;
-    if (peerTX && !ptpQoSBypass && (tx.phase == AirportAWDL::TXBlockAckQueue::Retiring ||
-        tx.phase == AirportAWDL::TXBlockAckQueue::Enabling)) {
+    if (peerTX && !ptpQoSBypass && !lightRXAckBypass &&
+        (tx.phase == AirportAWDL::TXBlockAckQueue::Retiring ||
+         tx.phase == AirportAWDL::TXBlockAckQueue::Enabling)) {
         mbuf_freem(packet); return EAGAIN;
     }
     if (lowLatencyQoS) {

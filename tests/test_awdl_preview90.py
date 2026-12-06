@@ -887,8 +887,8 @@ int main() {
         )
         ba_src += r"""
 int main() {
-    // 1. Paused TXBA queue with queued frames does NOT trip the 2-second stall watchdog,
-    //    and unpausing resets lastProgressUS so immediate serviceAWDLTXBlockAck stays Agreed!
+    // 1. Paused TXBA queue with queued frames stays Agreed below the 4-second paused limit,
+    //    and unpausing preserves lastProgressUS when frames are already waiting so stuck queues retire.
     ItlIwx d;
     auto r = txPeer(d);
     prepareTX(d, r);
@@ -898,6 +898,7 @@ int main() {
     Packet pkt;
     d.com.txq[tx.queue].queued = 1;
     d.com.txq[tx.queue].data[0].m = &pkt;
+    const uint64_t initialProgress = tx.lastProgressUS;
 
     // Advance 3 seconds while paused (refreshing peer so wanted() stays true).
     nowUS += 3000000;
@@ -907,16 +908,11 @@ int main() {
     assert(tx.phase == TXBlockAckQueue::Agreed);
     assert(d.awdlRadio.blockAckTXStats.retireStalls == 0);
 
-    // Unpause via setAWDLTXWindow(): resets lastProgressUS to nowUS -> serviceAWDLTXBlockAck stays Agreed!
+    // Unpause via setAWDLTXWindow(): queued frames preserve lastProgressUS so the 2.0 s stall retires!
     uint64_t end = nowUS + 60000;
     assert(!d.setAWDLTXWindow(grant, &end));
-    assert(!tx.paused && tx.lastProgressUS == nowUS);
+    assert(!tx.paused && tx.lastProgressUS == initialProgress);
     nowUS += 1000;
-    d.serviceAWDLTXBlockAck();
-    assert(tx.phase == TXBlockAckQueue::Agreed && d.awdlRadio.blockAckTXStats.retireStalls == 0);
-
-    // Genuine 2.0 s unpaused stall DOES retire and increment retireStalls!
-    nowUS += 2000000;
     d.awdlPeers.peers[0].lastSeenUS = nowUS;
     d.awdlPeers.peers[0].htCapabilitiesReceivedUS = nowUS;
     d.serviceAWDLTXBlockAck();

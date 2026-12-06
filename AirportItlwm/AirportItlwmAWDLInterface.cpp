@@ -2544,6 +2544,10 @@ void AirportItlwmAWDLInterface::drainPendingData()
             const auto &tx = state.blockAckTX;
             const bool peerTX = !multicast && !entry.lowLatency && tx.forPeer(ethernet);
             const bool blockAck = peerTX && tx.phase == TXBlockAckQueue::Agreed;
+            const bool lightRXAckBypass = peerTX && !ptp && !entry.second &&
+                size < TXBlockAckQueue::HeavyFrameBytes && !state.heavyTransmitActive(now) &&
+                state.lastHeavyRXPayloadUS && now >= state.lastHeavyRXPayloadUS &&
+                now - state.lastHeavyRXPayloadUS < 5000000ULL;
             const bool holdForAnnouncement = !(entry.lowLatency || ptp) && !drainMgmtBusy &&
                 now + drainLeadUS < state.dwell.windowEndUS && (psfDue(now) || broadcastDue(now));
             if (!onChannel() || holdForAnnouncement ||
@@ -2551,7 +2555,8 @@ void AirportItlwmAWDLInterface::drainPendingData()
                 state.queue == IWX_INVALID_QUEUE ||
                 (entry.second && !canAggregate())) return false;
             if (peerTX) {
-                if (!ptp && (tx.phase == TXBlockAckQueue::Enabling || tx.phase == TXBlockAckQueue::Retiring))
+                if (!ptp && !lightRXAckBypass &&
+                    (tx.phase == TXBlockAckQueue::Enabling || tx.phase == TXBlockAckQueue::Retiring))
                     return false;
                 uint64_t solicitDeadline = 1;
                 if (!psfDue(now) && !broadcastDue(now)) {
@@ -2568,7 +2573,8 @@ void AirportItlwmAWDLInterface::drainPendingData()
                         }
                     }
                 }
-                if (tx.negotiatingNow(now, solicitDeadline) && !state.deferReceiveProbe(now))
+                if (tx.negotiatingNow(now, solicitDeadline) && !state.deferReceiveProbe(now) &&
+                    !lightRXAckBypass)
                     return false;
             }
             const bool peerBAOpen = blockAck && state.listener && tx.configured && tx.enabled &&
@@ -3902,6 +3908,10 @@ void AirportItlwmAWDLInterface::tick()
                 const auto &tx = state.blockAckTX;
                 const bool peerTX = !multicast && !entry.lowLatency && tx.forPeer(ethernet);
                 const bool blockAck = peerTX && tx.phase == TXBlockAckQueue::Agreed;
+                const bool lightRXAckBypass = peerTX && !ptp && !entry.second &&
+                    size < TXBlockAckQueue::HeavyFrameBytes && !state.heavyTransmitActive(now) &&
+                    state.lastHeavyRXPayloadUS && now >= state.lastHeavyRXPayloadUS &&
+                    now - state.lastHeavyRXPayloadUS < 5000000ULL;
                 const bool mgmtBusy = mediaActive(now) && state.queue != IWX_INVALID_QUEUE &&
                     radio->com.txq[state.queue].queued != 0;
                 const bool holdForAnnouncement = !(entry.lowLatency || ptp) && !mgmtBusy &&
@@ -3911,7 +3921,8 @@ void AirportItlwmAWDLInterface::tick()
                     state.queue == IWX_INVALID_QUEUE ||
                     (entry.second && !canAggregate())) return false;
                 if (peerTX) {
-                    if (!ptp && (tx.phase == TXBlockAckQueue::Enabling || tx.phase == TXBlockAckQueue::Retiring))
+                    if (!ptp && !lightRXAckBypass &&
+                        (tx.phase == TXBlockAckQueue::Enabling || tx.phase == TXBlockAckQueue::Retiring))
                         return false;
                     uint64_t solicitDeadline = 1;
                     if (!psfDue(now) && !broadcastDue(now)) {
@@ -3928,7 +3939,8 @@ void AirportItlwmAWDLInterface::tick()
                             }
                         }
                     }
-                    if (tx.negotiatingNow(now, solicitDeadline) && !state.deferReceiveProbe(now))
+                    if (tx.negotiatingNow(now, solicitDeadline) && !state.deferReceiveProbe(now) &&
+                        !lightRXAckBypass)
                         return false;
                 }
                 const bool peerBAOpen = blockAck && state.listener && tx.configured && tx.enabled &&

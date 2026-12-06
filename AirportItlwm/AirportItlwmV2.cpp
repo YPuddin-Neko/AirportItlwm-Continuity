@@ -1215,9 +1215,10 @@ getCOUNTRY_CODE(OSObject *object,
     /* user_override_cc > firmware_cc > geo_location_cc */
     const bool fwWorld = !cc_fw || !cc_fw[0] ||
         (cc_fw[0] == 'Z' && cc_fw[1] == 'Z') ||
-        (cc_fw[0] == '0' && cc_fw[1] == '0');
+        (cc_fw[0] == '0' && cc_fw[1] == '0') ||
+        (cc_fw[0] == 'X' && cc_fw[1] == '0');
     const char *effective = user_override_cc[0] ? user_override_cc :
-        ((fwWorld && geo_location_cc[0]) ? geo_location_cc : (cc_fw ? cc_fw : ""));
+        (fwWorld ? (geo_location_cc[0] ? geo_location_cc : "ZZ") : cc_fw);
     strncpy((char*)cd->cc, effective, sizeof(cd->cc));
     return kIOReturnSuccess;
 }
