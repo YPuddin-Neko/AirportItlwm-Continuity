@@ -212,22 +212,6 @@ public:
         uint16_t channel;
         uint64_t seenUS;
     } awdlLocal5GHz[4] = {};
-#define AIRPORT_HAVE_AWDL_INFRA_PS 1
-    struct {
-        bool active;
-        uint64_t transitions;
-        uint64_t errors;
-        uint64_t disabledEpoch;
-        uint64_t lastHeavyAWDLUS;
-        uint64_t sameChannelSinceUS;
-        uint64_t windowStartUS;
-        uint32_t windowPackets;
-        uint32_t windowBytes;
-        uint64_t busyUntilUS;
-    } awdlInfraPS = {};
-    void noteInfraDataActivity(size_t bytes, uint64_t nowUS);
-    bool infraTrafficBusy(uint64_t nowUS) const;
-    int updateAWDLInfraPowerSave(bool forceDisable = false, bool skipDevicePower = false);
     bool awdlHasRXBA() const;
     int addAWDLBlockAckPeer(unsigned, const uint8_t *);
     void noteAWDLTXBlockAck(const uint8_t *, size_t, bool acceptedRX = false);

@@ -317,9 +317,6 @@ private:
         uint8_t address[6];
         uint64_t lastUS;
     } nativePeerNotifyCache[8];
-    uint8_t heavyTxBurstPeer[6];
-    uint64_t heavyTxBurstStartUS;
-    unsigned heavyTxBurstCount;
     AirportAWDL::ServiceMergeCache serviceMerge;
     bool serviceMergeEnabled;
     int32_t reportedLinkQuality;

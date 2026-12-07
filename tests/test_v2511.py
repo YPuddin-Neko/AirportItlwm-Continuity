@@ -301,14 +301,15 @@ int main() {
         src = p112._tick_harness(main_body)
         self.compile_run(src)
 
-    def test_v2511_3_heavy_tx_burst_guard_during_rx_prevents_single_frame_latch_and_allows_burst(self):
+    def test_v2511_3_heavy_tx_handshake_latches_immediately_during_rx_while_small_ack_bypasses(self):
         main_body = r"""
 int main() {
     const uint8_t peerAddr[] = {2, 0, 0, 0, 0, 9};
 
-    // 1. During active heavy RX with !heavyTransmitActive, frames #1..#3 (>= 512 B)
-    //    do NOT latch lastHeavyDataUS, lastDataUS, or call noteAWDLTXBlockAck.
-    //    An expired (> 250 ms) window resets the burst count; frame #4 within 250 ms latches.
+    // 1. Even during active heavy RX (e.g. right after receiving a 1200 B QUIC Initial
+    //    or TLS ClientHello), small pure-RX ACKs (< 512 B) do NOT refresh lastDataUS,
+    //    while the very first >= 512 B ServerHello / Certificate reply latches
+    //    lastHeavyDataUS, lastDataUS, and noteAWDLTXBlockAck immediately (0 ms delay).
     {
         clockUS = 10000000ULL;
         AirportItlwmAWDLInterface i;
@@ -329,52 +330,32 @@ int main() {
         tx.lastHeavyDataUS = 0;
         copyAddress(tx.peer, peerAddr);
         i.device.awdlRadio.lastHeavyRXPayloadUS = clockUS - 50000ULL;
+        i.device.com.txq[3].queued = 0;
         const uint64_t savedLastDataUS = tx.lastDataUS;
 
-        for (unsigned k = 0; k < 3; ++k) {
-            clockUS += 20000ULL;
-            i.bsd->output.push_back(sizedIPv6UDP(i.address.octet, peerAddr, 5000, 1200, uint8_t(k)));
-            assert(i.pullOutputPackets() == kIOReturnSuccess);
-            assert(tx.lastHeavyDataUS == 0);
-            assert(tx.lastDataUS == savedLastDataUS);
-            assert(i.device.noteTxBaCalls == 0);
-            assert(i.heavyTxBurstCount == k + 1);
-        }
-
-        // Advance > 250 ms: burst window resets to 1 and does not latch.
-        clockUS += 300000ULL;
-        i.device.awdlRadio.lastHeavyRXPayloadUS = clockUS - 50000ULL;
-        i.bsd->output.push_back(sizedIPv6UDP(i.address.octet, peerAddr, 5000, 1200, 0x10));
+        // Small ACK (< 512 B) during active RX leaves Station 4 timestamps untouched.
+        i.bsd->output.push_back(sizedIPv6UDP(i.address.octet, peerAddr, 5000, 99, 0x01));
         assert(i.pullOutputPackets() == kIOReturnSuccess);
-        assert(i.heavyTxBurstCount == 1);
-        assert(tx.lastHeavyDataUS == 0);
         assert(tx.lastDataUS == savedLastDataUS);
+        assert(tx.lastHeavyDataUS == 0);
         assert(i.device.noteTxBaCalls == 0);
 
-        // Push 3 more heavy frames within 100 ms -> frame #4 latches immediately.
-        for (unsigned k = 0; k < 2; ++k) {
-            clockUS += 10000ULL;
-            i.bsd->output.push_back(sizedIPv6UDP(i.address.octet, peerAddr, 5000, 1200, uint8_t(0x20 + k)));
-            assert(i.pullOutputPackets() == kIOReturnSuccess);
-            assert(tx.lastHeavyDataUS == 0);
-            assert(i.device.noteTxBaCalls == 0);
-        }
+        // First heavy (>= 512 B) handshake reply latches immediately with 0 ms delay.
         clockUS += 10000ULL;
-        i.bsd->output.push_back(sizedIPv6UDP(i.address.octet, peerAddr, 5000, 1200, 0x22));
+        i.bsd->output.push_back(sizedIPv6UDP(i.address.octet, peerAddr, 5000, 1200, 0x10));
         assert(i.pullOutputPackets() == kIOReturnSuccess);
-        assert(i.heavyTxBurstCount == 4);
         assert(tx.lastHeavyDataUS == clockUS);
         assert(tx.lastDataUS == clockUS);
         assert(i.device.noteTxBaCalls == 1);
 
-        // drain() resets burst tracker cleanly.
+        // drain() resets nativePeerNotifyCache cleanly via resetInterfaceFastPathStateOn.
+        i.nativePeerNotifyCache[0].lastUS = clockUS;
         i.drain();
-        assert(i.heavyTxBurstCount == 0);
-        assert(i.heavyTxBurstStartUS == 0);
+        assert(i.nativePeerNotifyCache[0].lastUS == 0);
     }
 
     // 2. When !heavyReceiveActive (Sidecar or AirDrop TX start), the very first
-    //    >= 512 B frame latches immediately with 0 ms delay.
+    //    >= 512 B frame also latches immediately with 0 ms delay.
     {
         clockUS = 20000000ULL;
         AirportItlwmAWDLInterface i;
@@ -417,10 +398,7 @@ int main() {
             "uint64_t nativeDataPeerNotifications=0,nativeDataPeerLockMisses=0;",
             "friend struct AirportAWDL::Detail::InterfaceAccess;\n"
             "    uint64_t nativeDataPeerNotifications=0,nativeDataPeerLockMisses=0;\n"
-            "    struct NativePeerNotifyStamp { uint8_t address[6]; uint64_t lastUS; } nativePeerNotifyCache[8]={};\n"
-            "    uint8_t heavyTxBurstPeer[6]={};\n"
-            "    uint64_t heavyTxBurstStartUS=0;\n"
-            "    unsigned heavyTxBurstCount=0;",
+            "    struct NativePeerNotifyStamp { uint8_t address[6]; uint64_t lastUS; } nativePeerNotifyCache[8]={};",
         )
         self.compile_run(src)
 

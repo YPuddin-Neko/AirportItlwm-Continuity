@@ -2122,18 +2122,13 @@ IOReturn AirportItlwmAWDLInterface::pullOutputPackets()
                         auto &txBA = radio->awdlRadio.blockAckTX;
                         const bool pureRXSmallAck = AirportAWDL::pureRXSmallAckBypassOn(
                             *radio, entry.queuedUS, pktLen, TXBlockAckQueue::HeavyFrameBytes);
-                        const bool heavyFrame = pktLen >= TXBlockAckQueue::HeavyFrameBytes;
-                        const bool latchHeavyTX = heavyFrame &&
-                            AirportAWDL::shouldLatchHeavyTxDuringRXOn(*this, *radio, header, entry.queuedUS);
-                        const bool sameTxPeer = txBA.configured && txBA.forPeer(header);
-                        if (sameTxPeer && txBA.phase != TXBlockAckQueue::Retiring) {
-                            if (!pureRXSmallAck && (!heavyFrame || latchHeavyTX))
+                        if (txBA.configured && txBA.forPeer(header) && txBA.phase != TXBlockAckQueue::Retiring) {
+                            if (!pureRXSmallAck)
                                 txBA.lastDataUS = entry.queuedUS;
-                            if (latchHeavyTX)
+                            if (pktLen >= TXBlockAckQueue::HeavyFrameBytes)
                                 txBA.lastHeavyDataUS = entry.queuedUS;
                         }
-                        if (radio->awdlRadio.listener && heavyFrame && pktLen <= 1514 &&
-                            (!sameTxPeer || latchHeavyTX))
+                        if (radio->awdlRadio.listener && pktLen >= TXBlockAckQueue::HeavyFrameBytes && pktLen <= 1514)
                             radio->noteAWDLTXBlockAck(header, pktLen);
                     }
                 }
