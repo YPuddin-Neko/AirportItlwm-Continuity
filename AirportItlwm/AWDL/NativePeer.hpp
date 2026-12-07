@@ -3,6 +3,7 @@
 #define AIRPORT_AWDL_NATIVE_PEER_HPP
 #include <stddef.h>
 #include <stdint.h>
+#include "RadioTraits.hpp"
 
 // 24H32 updateLocalCounters reads these delta slots through offset 0x100.
 // This adapter is only for that callee, not updateInterfaceDataStats.

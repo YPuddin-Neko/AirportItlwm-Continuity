@@ -400,7 +400,7 @@ int main() {
         assert(!d.clearAWDLBlockAck());
     }
 
-    // 2. TID 0 (DataTID): SN=100 lost, SN=101 buffered -> still waits full 40 ms!
+    // 2. TID 0 (DataTID): SN=100 lost, SN=101 buffered -> waits full 25 ms.
     {
         ItlIwx d;
         auto r0 = request(d, 0, 0, 100);
@@ -409,11 +409,11 @@ int main() {
         receive(d, p0.get(), b0, 101, 100);
         assert(d.delivered.empty());
 
-        nowUS += 35000; // 35 ms < 40 ms: must still wait on TID 0
+        nowUS += 24000; // 24 ms < 25 ms: must still wait on TID 0
         ItlIwx::iwx_reorder_timer_expired(&d.com.sc_rxba_data[b0].reorder_buf);
         assert(d.delivered.empty() && !p0->frees);
 
-        nowUS += 6000; // 41 ms > 40 ms: now releases
+        nowUS += 2000; // 26 ms > 25 ms: now releases
         ItlIwx::iwx_reorder_timer_expired(&d.com.sc_rxba_data[b0].reorder_buf);
         assert((d.delivered == std::vector<uint16_t>{11}) && p0->frees);
         assert(!d.clearAWDLBlockAck());

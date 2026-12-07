@@ -151,6 +151,111 @@ template <typename R>
 inline bool pureRXSmallAckBypass(const R &, uint64_t, size_t, size_t, long) {
     return false;
 }
+struct InterfaceAccess {
+    template <typename I>
+    static inline auto resetFastPathState(I &iface, int)
+        -> decltype((void)iface.nativePeerNotifyCache[0].lastUS,
+                    (void)iface.heavyTxBurstPeer[0],
+                    (void)iface.heavyTxBurstStartUS,
+                    (void)iface.heavyTxBurstCount,
+                    void()) {
+        for (unsigned i = 0; i < 8U; ++i) {
+            for (unsigned b = 0; b < 6U; ++b)
+                iface.nativePeerNotifyCache[i].address[b] = 0;
+            iface.nativePeerNotifyCache[i].lastUS = 0;
+        }
+        for (unsigned b = 0; b < 6U; ++b)
+            iface.heavyTxBurstPeer[b] = 0;
+        iface.heavyTxBurstStartUS = 0;
+        iface.heavyTxBurstCount = 0;
+    }
+    template <typename I>
+    static inline void resetFastPathState(I &, long) {}
+    template <typename I, typename R>
+    static inline auto latchHeavyTxDuringRX(I &iface, const R &radio, const uint8_t *peer,
+                                            uint64_t nowUS, int)
+        -> decltype((void)iface.heavyTxBurstPeer,
+                    (void)iface.heavyTxBurstStartUS,
+                    (void)iface.heavyTxBurstCount,
+                    (void)radio.awdlRadio.heavyReceiveActive(nowUS),
+                    (void)radio.awdlRadio.heavyTransmitActive(nowUS),
+                    bool()) {
+        const auto &state = radio.awdlRadio;
+        if (!state.heavyReceiveActive(nowUS) || state.heavyTransmitActive(nowUS)) {
+            iface.heavyTxBurstCount = 0;
+            iface.heavyTxBurstStartUS = 0;
+            return true;
+        }
+        bool samePeer = true;
+        for (unsigned i = 0; i < 6; ++i) {
+            if (iface.heavyTxBurstPeer[i] != peer[i]) {
+                samePeer = false;
+                break;
+            }
+        }
+        if (!samePeer || !iface.heavyTxBurstStartUS || nowUS < iface.heavyTxBurstStartUS ||
+            nowUS - iface.heavyTxBurstStartUS > 250000ULL) {
+            for (unsigned i = 0; i < 6; ++i) iface.heavyTxBurstPeer[i] = peer[i];
+            iface.heavyTxBurstStartUS = nowUS;
+            iface.heavyTxBurstCount = 1U;
+        } else if (iface.heavyTxBurstCount < 4U) {
+            ++iface.heavyTxBurstCount;
+        }
+        return iface.heavyTxBurstCount >= 4U;
+    }
+    template <typename I, typename R>
+    static inline bool latchHeavyTxDuringRX(I &, const R &, const uint8_t *, uint64_t, long) {
+        return true;
+    }
+    template <typename I, typename F>
+    static inline auto receiveNotifyNativePeer(I &iface, const F &frame, int)
+        -> decltype((void)iface.nativePeerNotifyCache[0].lastUS,
+                    (void)iface.nativePeerNotifyNowUS(),
+                    void()) {
+        const uint64_t nowUS = iface.nativePeerNotifyNowUS();
+        unsigned emptySlot = 8U, oldestSlot = 0U;
+        uint64_t oldestUS = UINT64_MAX;
+        for (unsigned i = 0; i < 8U; ++i) {
+            const auto &slot = iface.nativePeerNotifyCache[i];
+            if (slot.lastUS) {
+                bool match = true;
+                for (unsigned b = 0; b < 6; ++b) {
+                    if (slot.address[b] != frame.source[b]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    if (nowUS >= slot.lastUS && nowUS - slot.lastUS < 50000ULL)
+                        return;
+                    const uint64_t before = iface.nativeDataPeerNotifications;
+                    iface.notifyNativeDataPeer(frame);
+                    if (iface.nativeDataPeerNotifications != before)
+                        iface.nativePeerNotifyCache[i].lastUS = nowUS ? nowUS : 1ULL;
+                    return;
+                }
+                if (slot.lastUS < oldestUS) {
+                    oldestUS = slot.lastUS;
+                    oldestSlot = i;
+                }
+            } else if (emptySlot == 8U) {
+                emptySlot = i;
+            }
+        }
+        const uint64_t before = iface.nativeDataPeerNotifications;
+        iface.notifyNativeDataPeer(frame);
+        if (iface.nativeDataPeerNotifications != before) {
+            const unsigned target = emptySlot < 8U ? emptySlot : oldestSlot;
+            for (unsigned b = 0; b < 6; ++b)
+                iface.nativePeerNotifyCache[target].address[b] = frame.source[b];
+            iface.nativePeerNotifyCache[target].lastUS = nowUS ? nowUS : 1ULL;
+        }
+    }
+    template <typename I, typename F>
+    static inline void receiveNotifyNativePeer(I &iface, const F &frame, long) {
+        iface.notifyNativeDataPeer(frame);
+    }
+};
 }
 
 template <typename R>
@@ -203,6 +308,18 @@ inline bool realtimeOrHeavyMediaActiveOf(const R &r, uint64_t nowUS) {
 template <typename R>
 inline bool pureRXSmallAckBypassOn(const R &radio, uint64_t nowUS, size_t pktLen, size_t heavyBytes) {
     return Detail::pureRXSmallAckBypass(radio, nowUS, pktLen, heavyBytes, 0);
+}
+template <typename I>
+inline void resetInterfaceFastPathStateOn(I &iface) {
+    Detail::InterfaceAccess::resetFastPathState(iface, 0);
+}
+template <typename I, typename R>
+inline bool shouldLatchHeavyTxDuringRXOn(I &iface, const R &radio, const uint8_t *peer, uint64_t nowUS) {
+    return Detail::InterfaceAccess::latchHeavyTxDuringRX(iface, radio, peer, nowUS, 0);
+}
+template <typename I, typename F>
+inline void receiveNotifyNativePeerOn(I &iface, const F &frame) {
+    Detail::InterfaceAccess::receiveNotifyNativePeer(iface, frame, 0);
 }
 }
 

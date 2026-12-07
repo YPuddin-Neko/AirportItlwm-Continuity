@@ -224,9 +224,11 @@ attachToDataLinkLayer( IOOptionBits options, void *parameter )
 #if defined(KERNEL) && __IO80211_TARGET == __MAC_15_2
         if (ifnet_t ifp = getIfnet()) {
             const int role = interface->getInterfaceRole();
-            if (role == APPLE80211_VIF_AWDL)
+            if (role == APPLE80211_VIF_AWDL) {
+                ifnet_set_mtu(ifp, 1500);
+                ifnet_set_baudrate(ifp, 866700000ULL);
                 ifnet_set_sndq_maxlen(ifp, 512);
-            else if (role != APPLE80211_VIF_LOW_LATENCY)
+            } else if (role != APPLE80211_VIF_LOW_LATENCY)
                 ifnet_set_sndq_maxlen(ifp, 2048);
         }
 #endif

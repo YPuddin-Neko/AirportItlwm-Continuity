@@ -4317,7 +4317,7 @@ iwx_reorder_timer_expired(void *arg)
     const uint64_t llwTimeoutUS = 8000ULL;
     const uint64_t infraTimeoutUS = rxba->tid >= 4 ? 25000ULL : RX_REORDER_BUF_TIMEOUT_MQ_USEC;
     const uint64_t reorderTimeoutUS = rxba->sta_id != IWX_STATION_ID ?
-        (llw ? llwTimeoutUS : 40000ULL) : infraTimeoutUS;
+        (llw ? llwTimeoutUS : 25000ULL) : infraTimeoutUS;
     USEC_TO_TIMEVAL(reorderTimeoutUS, &timeout);
     bool haveUnexpiredGap = false;
     
@@ -5661,6 +5661,16 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
                      m, BPF_DIRECTION_IN);
     }
 #endif
+#ifdef AIRPORT_HAVE_AWDL_INFRA_PS
+    if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA &&
+        !(wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_NODATA) &&
+        !IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+        struct timeval tv;
+        getmicrouptime(&tv);
+        noteInfraDataActivity(mbuf_pkthdr_len(m),
+            uint64_t(tv.tv_sec) * 1000000ULL + uint64_t(tv.tv_usec));
+    }
+#endif
     ieee80211_inputm(IC2IFP(ic), m, ni, rxi, ml);
     ieee80211_release_node(ic, ni);
 }
@@ -5797,7 +5807,7 @@ iwx_release_frames(struct iwx_softc *sc, struct ieee80211_node *ni,
             const bool llw = rxba->sta_id != IWX_STATION_ID && rxba->tid == 7;
             const uint64_t infraTimeoutUS = rxba->tid >= 4 ? 25000ULL : RX_REORDER_BUF_TIMEOUT_MQ_USEC;
             const uint64_t reorderTimeoutUS = rxba->sta_id != IWX_STATION_ID ?
-                (llw ? 8000ULL : 40000ULL) : infraTimeoutUS;
+                (llw ? 8000ULL : 25000ULL) : infraTimeoutUS;
             getmicrouptime(&now);
             USEC_TO_TIMEVAL(reorderTimeoutUS, &timeout);
             timeradd(&entries[index].reorder_time, &timeout, &expiry);
@@ -5887,7 +5897,7 @@ set_timer:
         if (!timeout_pending(&reorder_buf->reorder_timer)) {
             timeout_add_usec(&reorder_buf->reorder_timer,
                 rxba->sta_id != IWX_STATION_ID ?
-                    (llw ? llwTimeoutUS : 40000ULL) : infraTimeoutUS);
+                    (llw ? llwTimeoutUS : 25000ULL) : infraTimeoutUS);
         }
     } else
         timeout_del(&reorder_buf->reorder_timer);
@@ -6653,7 +6663,7 @@ void ItlIwx::publishAWDLReceive()
     if (awdlPublishedSecond != ~uint64_t(0) && uint64_t(now.tv_sec) >= awdlPublishedSecond &&
         uint64_t(now.tv_sec) - awdlPublishedSecond < minIntervalSec)
         return;
-    OSDictionary *values = OSDictionary::withCapacity(32);
+    OSDictionary *values = OSDictionary::withCapacity(48);
     if (!values)
         return;
     bool complete = true;
@@ -6737,6 +6747,11 @@ void ItlIwx::publishAWDLReceive()
     number("LLWWindowContinuations", awdlRadio.llwWindowContinuations);
     number("BlockAckRXRejectedFrames", awdlBA.rejected);
     number("NonAPDataDropped", awdlNonAPDataDropped);
+#ifdef AIRPORT_HAVE_AWDL_INFRA_PS
+    number("InfraPowerSaveActive", awdlInfraPS.active ? 1ULL : 0ULL);
+    number("InfraPowerSaveTransitions", awdlInfraPS.transitions);
+    number("InfraPowerSaveErrors", awdlInfraPS.errors);
+#endif
     number("RXDescriptorSampled", awdlReceiveDiagnostics.sampled);
     number("RXDescriptorCRCOK", awdlReceiveDiagnostics.crcOK);
     number("RXDescriptorCRCBad", awdlReceiveDiagnostics.crcBad);
@@ -8400,8 +8415,17 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int ra
     }
     
 #ifdef AIRPORT_WCL
-    if (rawQueue < 0 && type == IEEE80211_FC0_TYPE_DATA && !(subtype & IEEE80211_FC0_SUBTYPE_NODATA))
+    if (rawQueue < 0 && type == IEEE80211_FC0_TYPE_DATA && !(subtype & IEEE80211_FC0_SUBTYPE_NODATA)) {
         ++ic->ic_wcl_tx_packets[trafficAC];
+#ifdef AIRPORT_HAVE_AWDL_INFRA_PS
+        if (!IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+            struct timeval tv;
+            getmicrouptime(&tv);
+            noteInfraDataActivity(totlen,
+                uint64_t(tv.tv_sec) * 1000000ULL + uint64_t(tv.tv_usec));
+        }
+#endif
+    }
 #endif
     return 0;
 }
@@ -11536,6 +11560,16 @@ iwx_run_stop(struct iwx_softc *sc)
     int err, i;
     
     splassert(IPL_NET);
+#ifdef AIRPORT_HAVE_AWDL_INFRA_PS
+    if (awdlInfraPS.active) {
+        if (in && (sc->sc_flags & IWX_FLAG_MAC_ACTIVE)) {
+            if (iwx_power_mac_update_mode(sc, in))
+                ++awdlInfraPS.errors;
+        }
+        awdlInfraPS.active = false;
+        ++awdlInfraPS.transitions;
+    }
+#endif
     
     err = iwx_flush_sta(sc, in);
     if (err) {

@@ -163,14 +163,14 @@ int main() {
         assert(!d.iwx_sta_rx_agg(&d.com, &d.bss, 0, 0, 0, 0, 0));
     }
 
-    // 3. awdl0 DataTID (sta_id != IWX_STATION_ID, tid == 0) keeps its initial 40 ms deadline
-    //    across subsequent out-of-order arrivals instead of pushing 40 ms forward per packet.
+    // 3. awdl0 DataTID (sta_id != IWX_STATION_ID, tid == 0) keeps its initial 25 ms deadline
+    //    across subsequent out-of-order arrivals instead of pushing 25 ms forward per packet.
     {
         ItlIwx d;
         auto r0 = request(d, 0, 0, 300);
         const unsigned b0 = start(d, r0);
         auto &buf = d.com.sc_rxba_data[b0].reorder_buf;
-        const uint64_t awdlDeadline = nowUS + 40000ULL;
+        const uint64_t awdlDeadline = nowUS + 25000ULL;
 
         auto a1 = packet(d, r0, 301, 31);
         auto a2 = packet(d, r0, 302, 32);

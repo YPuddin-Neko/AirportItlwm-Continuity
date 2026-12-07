@@ -446,7 +446,7 @@ int main() {
         self.compile_run("#define DEBUG 0\n" + tick_src)
 
     def test_p87_awdl_40ms_reorder_timeout_and_telemetry(self):
-        # 1. Runtime check: AWDL RX reorder expires after 40 ms while AP (sta_id==0) stays 100 ms.
+        # 1. Runtime check: AWDL RX reorder expires after 25 ms while AP (sta_id==0) stays 100 ms.
         source = (support.ROOT / "tests/fixtures/awdl_ba.cpp").read_text().rsplit("int main()", 1)[0]
         source += r"""
 int main() {
@@ -458,12 +458,12 @@ int main() {
     receive(d, gap.get(), b, 105, 103);
     assert(d.delivered.empty() && !gap->frees);
 
-    // At +39 ms: NOT yet expired.
-    nowUS += 39000;
+    // At +24 ms: NOT yet expired.
+    nowUS += 24000;
     ItlIwx::iwx_reorder_timer_expired(&d.com.sc_rxba_data[b].reorder_buf);
     assert(d.delivered.empty() && !gap->frees);
 
-    // At +41 ms total: AWDL reorder gap expires cleanly without waiting 100 ms!
+    // At +26 ms total: AWDL reorder gap expires cleanly without waiting 100 ms.
     nowUS += 2000;
     ItlIwx::iwx_reorder_timer_expired(&d.com.sc_rxba_data[b].reorder_buf);
     assert(d.delivered.size() == 1 && d.delivered.back() == 55 && gap->frees);

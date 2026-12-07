@@ -568,7 +568,7 @@ int main() {
 """
         self.compile_run(p91._build_radio_harness(extra_radio))
 
-        # Verify 8 ms (8000 us) TID 7 reorder deadline vs 40 ms TID 0:
+        # Verify 8 ms (8000 us) TID 7 reorder deadline vs 25 ms TID 0:
         extra_ba = r"""
 int main() {
     ItlIwx d;
@@ -583,7 +583,7 @@ int main() {
     unsigned b0 = start(d, r0);
     auto p0 = packet(d, r0, 601, 2);
     receive(d, p0.get(), b0, 601, 600);
-    assert(d.com.sc_rxba_data[b0].reorder_buf.reorder_timer->deadline == nowUS + 40000ULL);
+    assert(d.com.sc_rxba_data[b0].reorder_buf.reorder_timer->deadline == nowUS + 25000ULL);
 
     assert(!d.clearAWDLBlockAck());
     return 0;

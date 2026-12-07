@@ -54,7 +54,7 @@ int main() {
         auto llwPkt = packet(d, r7, 401, 0xbb);
         receive(d, awdlPkt.get(), b0, 301, 300);
         receive(d, llwPkt.get(), b7, 401, 400);
-        assert(d.com.sc_rxba_data[b0].reorder_buf.reorder_timer->deadline == t0 + 40000ULL);
+        assert(d.com.sc_rxba_data[b0].reorder_buf.reorder_timer->deadline == t0 + 25000ULL);
         assert(d.com.sc_rxba_data[b7].reorder_buf.reorder_timer->deadline == t0 + 8000ULL);
         fireReorderTimer(d.com.sc_rxba_data[b7].reorder_buf);
         fireReorderTimer(d.com.sc_rxba_data[b0].reorder_buf);

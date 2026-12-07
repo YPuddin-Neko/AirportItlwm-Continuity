@@ -423,6 +423,7 @@ bool AirportItlwmAWDLInterface::init(IO80211Controller *controller, ether_addr *
     nativeSequenceValid = false;
     nativeDataPeerNotifications = 0;
     nativeDataPeerLockMisses = 0;
+    AirportAWDL::resetInterfaceFastPathStateOn(*this);
     serviceMerge = {};
     serviceMergeEnabled = true;
     reportedLinkQuality = -2;
@@ -517,6 +518,7 @@ void AirportItlwmAWDLInterface::drain()
 {
     serviceMerge.clear();
     llwFlows.clear();
+    AirportAWDL::resetInterfaceFastPathStateOn(*this);
     for (auto &reply : blockAckReplies) {
         if (reply.state != BlockAckReply::Free) ++blockAckFailed;
         reply = {};
@@ -1657,6 +1659,11 @@ bool AirportItlwmAWDLInterface::deliverLLWOrMirror(const DataView &frame, mbuf_t
     return false;
 }
 
+uint64_t AirportItlwmAWDLInterface::nativePeerNotifyNowUS() const
+{
+    return awdlNow();
+}
+
 void AirportItlwmAWDLInterface::receive(void *context, const DataView &frame)
 {
     auto self = static_cast<AirportItlwmAWDLInterface *>(context);
@@ -1670,7 +1677,7 @@ void AirportItlwmAWDLInterface::receive(void *context, const DataView &frame)
     if (sameAddress(frame.destination, self->address.octet) &&
         unicastAddress(frame.source) && !sameAddress(frame.source, self->address.octet))
         self->recordNativeDataActivity(false, unsigned(length));
-    self->notifyNativeDataPeer(frame);
+    AirportAWDL::receiveNotifyNativePeerOn(*self, frame);
     if (self->deliverLLWOrMirror(frame, packet, length)) return;
     if (self->bsd->inputPacket(packet, unsigned(length))) ++self->rxDelivered;
     else ++self->rxDropped;
@@ -2115,13 +2122,18 @@ IOReturn AirportItlwmAWDLInterface::pullOutputPackets()
                         auto &txBA = radio->awdlRadio.blockAckTX;
                         const bool pureRXSmallAck = AirportAWDL::pureRXSmallAckBypassOn(
                             *radio, entry.queuedUS, pktLen, TXBlockAckQueue::HeavyFrameBytes);
-                        if (txBA.configured && txBA.forPeer(header) && txBA.phase != TXBlockAckQueue::Retiring) {
-                            if (!pureRXSmallAck)
+                        const bool heavyFrame = pktLen >= TXBlockAckQueue::HeavyFrameBytes;
+                        const bool latchHeavyTX = heavyFrame &&
+                            AirportAWDL::shouldLatchHeavyTxDuringRXOn(*this, *radio, header, entry.queuedUS);
+                        const bool sameTxPeer = txBA.configured && txBA.forPeer(header);
+                        if (sameTxPeer && txBA.phase != TXBlockAckQueue::Retiring) {
+                            if (!pureRXSmallAck && (!heavyFrame || latchHeavyTX))
                                 txBA.lastDataUS = entry.queuedUS;
-                            if (pktLen >= TXBlockAckQueue::HeavyFrameBytes)
+                            if (latchHeavyTX)
                                 txBA.lastHeavyDataUS = entry.queuedUS;
                         }
-                        if (radio->awdlRadio.listener && pktLen >= TXBlockAckQueue::HeavyFrameBytes && pktLen <= 1514)
+                        if (radio->awdlRadio.listener && heavyFrame && pktLen <= 1514 &&
+                            (!sameTxPeer || latchHeavyTX))
                             radio->noteAWDLTXBlockAck(header, pktLen);
                     }
                 }
@@ -2528,12 +2540,19 @@ void AirportItlwmAWDLInterface::drainPendingData()
         auto canAggregate = [&]() {
             if (entry.lowLatency || ptp) return false;
             const auto *peer = multicast ? nullptr : radio->awdlPeers.find(ethernet, now);
-            const auto &tx = radio->awdlRadio.blockAckTX;
+            const auto &state = radio->awdlRadio;
+            const auto &tx = state.blockAckTX;
+            if (!multicast && !entry.second && tx.forPeer(ethernet) &&
+                size < TXBlockAckQueue::HeavyFrameBytes && !state.heavyTransmitActive(now) &&
+                state.lastHeavyRXPayloadUS && now >= state.lastHeavyRXPayloadUS &&
+                now - state.lastHeavyRXPayloadUS < 5000000ULL &&
+                (!tx.configured || !radio->com.txq[tx.queue].queued))
+                return false;
             if (!multicast && tx.forPeer(ethernet) && !tx.allowsSoftwareAggregate(now) &&
-                !(tx.phase == TXBlockAckQueue::Asking && radio->awdlRadio.deferReceiveProbe(now)))
+                !(tx.phase == TXBlockAckQueue::Asking && state.deferReceiveProbe(now)))
                 return tx.phase == TXBlockAckQueue::Agreed && tx.amsdu && peer && peer->txHTMcs(now);
-            return radio->awdlRadio.dataQueueConfigured && peer &&
-                peer->aggregateTX(now, radio->dmaEpoch, radio->awdlRadio.channel, radio->awdlMinRateMbps);
+            return state.dataQueueConfigured && peer &&
+                peer->aggregateTX(now, radio->dmaEpoch, state.channel, radio->awdlMinRateMbps);
         };
         auto splitUnsubmitted = [&]() {
             Pending second = entry;
@@ -3914,12 +3933,19 @@ void AirportItlwmAWDLInterface::tick()
             auto canAggregate = [&]() {
                 if (entry.lowLatency || ptp) return false;
                 const auto *peer = multicast ? nullptr : radio->awdlPeers.find(ethernet, now);
-                const auto &tx = radio->awdlRadio.blockAckTX;
+                const auto &state = radio->awdlRadio;
+                const auto &tx = state.blockAckTX;
+                if (!multicast && !entry.second && tx.forPeer(ethernet) &&
+                    size < TXBlockAckQueue::HeavyFrameBytes && !state.heavyTransmitActive(now) &&
+                    state.lastHeavyRXPayloadUS && now >= state.lastHeavyRXPayloadUS &&
+                    now - state.lastHeavyRXPayloadUS < 5000000ULL &&
+                    (!tx.configured || !radio->com.txq[tx.queue].queued))
+                    return false;
                 if (!multicast && tx.forPeer(ethernet) && !tx.allowsSoftwareAggregate(now) &&
-                    !(tx.phase == TXBlockAckQueue::Asking && radio->awdlRadio.deferReceiveProbe(now)))
+                    !(tx.phase == TXBlockAckQueue::Asking && state.deferReceiveProbe(now)))
                     return tx.phase == TXBlockAckQueue::Agreed && tx.amsdu && peer && peer->txHTMcs(now);
-                return radio->awdlRadio.dataQueueConfigured && peer &&
-                    peer->aggregateTX(now, radio->dmaEpoch, radio->awdlRadio.channel, radio->awdlMinRateMbps);
+                return state.dataQueueConfigured && peer &&
+                    peer->aggregateTX(now, radio->dmaEpoch, state.channel, radio->awdlMinRateMbps);
             };
             auto splitUnsubmitted = [&]() {
                 Pending second = entry;

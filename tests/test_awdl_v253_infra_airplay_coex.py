@@ -397,7 +397,7 @@ int main() {
         assert((d.apDelivered == std::vector<uint16_t>{uint16_t(6000 + tid)}) && p201->frees == 1);
     }
 
-    // 3. AWDL DataTID (sta_id != IWX_STATION_ID, tid=0) keeps 40 ms and LLW (tid=7) keeps 8 ms:
+    // 3. AWDL DataTID (sta_id != IWX_STATION_ID, tid=0) keeps 25 ms and LLW (tid=7) keeps 8 ms:
     {
         ItlIwx d;
         BlockAckRequest r0 = request(d, 0, 0, 300);
@@ -408,7 +408,7 @@ int main() {
 
         auto awdlPkt = packet(d, r0, 301, 0xaa);
         receive(d, awdlPkt.get(), b0, 301, 300);
-        assert(d.com.sc_rxba_data[b0].reorder_buf.reorder_timer->deadline == t0 + 40000ULL);
+        assert(d.com.sc_rxba_data[b0].reorder_buf.reorder_timer->deadline == t0 + 25000ULL);
 
         auto llwPkt = packet(d, r7, 401, 0xbb);
         receive(d, llwPkt.get(), b7, 401, 400);

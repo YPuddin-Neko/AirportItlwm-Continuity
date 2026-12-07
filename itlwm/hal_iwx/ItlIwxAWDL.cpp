@@ -602,6 +602,10 @@ int ItlIwx::serviceAWDLListener(uint16_t channel, uint64_t windowEndUS, RadioSta
     };
     if (!wanted()) { error = ECANCELED; goto fail; }
     if (policy.unbindIdle) {
+#ifdef AIRPORT_HAVE_AWDL_INFRA_PS
+        if (updateAWDLInfraPowerSave(true) == ENXIO) return ENXIO;
+        if (!wanted()) { error = ECANCELED; goto fail; }
+#endif
         if (!awdlRadio.idleUnbound &&
             (awdlRadio.binding || awdlRadio.station || awdlRadio.queue != IWX_INVALID_QUEUE)) {
             error = finishAWDLDwell();
@@ -794,6 +798,9 @@ int ItlIwx::serviceAWDLListener(uint16_t channel, uint64_t windowEndUS, RadioSta
         d.eawEndUS = windowEndUS;
         d.windowEndUS = windowEndUS - closeLeadUS;
     }
+#ifdef AIRPORT_HAVE_AWDL_INFRA_PS
+    if (updateAWDLInfraPowerSave(false) == ENXIO) return ENXIO;
+#endif
     awdlRadio.changing = false;
     awdlRadio.lastError = 0;
     return 0;
@@ -1050,6 +1057,9 @@ int ItlIwx::stopAWDLRadio()
         awdlRadio.stopPending = false;
         return 0;
     }
+#ifdef AIRPORT_HAVE_AWDL_INFRA_PS
+    if (updateAWDLInfraPowerSave(true, true) == ENXIO) return ENXIO;
+#endif
     error = finishAWDLDwell();
     if (epoch != dmaEpoch) return ENXIO;
     if (error == EINPROGRESS) {
@@ -1094,6 +1104,15 @@ void ItlIwx::resetAWDLRadio()
     awdlRadio.ready = awdlRadio.changing = awdlRadio.fault = awdlRadio.stopPending = false;
 #ifdef AIRPORT_HAVE_AWDL_LOCAL_5GHZ
     memset(awdlLocal5GHz, 0, sizeof(awdlLocal5GHz));
+#endif
+#ifdef AIRPORT_HAVE_AWDL_INFRA_PS
+    awdlInfraPS.active = false;
+    awdlInfraPS.lastHeavyAWDLUS = 0;
+    awdlInfraPS.sameChannelSinceUS = 0;
+    awdlInfraPS.windowStartUS = 0;
+    awdlInfraPS.windowPackets = 0;
+    awdlInfraPS.windowBytes = 0;
+    awdlInfraPS.busyUntilUS = 0;
 #endif
     awdlRadio.cleanupError = 0;
     awdlRadio.mac = awdlRadio.binding = awdlRadio.station = awdlRadio.awake = false;
@@ -2753,4 +2772,126 @@ int ItlIwx::transmitAWDL(mbuf_t packet, uint64_t token, uint64_t deadlineUS)
     }
     return error;
 }
+
+#ifdef AIRPORT_HAVE_AWDL_INFRA_PS
+void ItlIwx::noteInfraDataActivity(size_t bytes, uint64_t nowUS)
+{
+    static constexpr uint64_t WindowUS = 500000ULL;
+    static constexpr uint32_t BurstPackets = 12U;
+    static constexpr uint32_t BurstBytes = 16384U;
+    static constexpr uint64_t HoldoffUS = 2000000ULL;
+    if (!awdlInfraPS.windowStartUS || nowUS < awdlInfraPS.windowStartUS ||
+        nowUS - awdlInfraPS.windowStartUS >= WindowUS) {
+        awdlInfraPS.windowStartUS = nowUS;
+        awdlInfraPS.windowPackets = 0;
+        awdlInfraPS.windowBytes = 0;
+    }
+    ++awdlInfraPS.windowPackets;
+    const uint32_t add = bytes > UINT32_MAX - awdlInfraPS.windowBytes ?
+        UINT32_MAX - awdlInfraPS.windowBytes : uint32_t(bytes);
+    awdlInfraPS.windowBytes += add;
+    if (awdlInfraPS.windowPackets >= BurstPackets || awdlInfraPS.windowBytes >= BurstBytes)
+        awdlInfraPS.busyUntilUS = nowUS + HoldoffUS;
+}
+
+bool ItlIwx::infraTrafficBusy(uint64_t nowUS) const
+{
+    return awdlInfraPS.busyUntilUS != 0 && nowUS < awdlInfraPS.busyUntilUS;
+}
+
+int ItlIwx::updateAWDLInfraPowerSave(bool forceDisable, bool skipDevicePower)
+{
+    static constexpr uint64_t HeavyHoldUS = 2000000ULL;
+    static constexpr uint64_t SameChannelExitUS = 1000000ULL;
+    static constexpr uint32_t IdlePSTimeoutUS = 20000U;
+    if (!getMainWorkLoop()->inGate()) return EBUSY;
+    const auto &ic = com.sc_ic;
+    const bool infraValid = ic.ic_opmode == IEEE80211_M_STA &&
+        ic.ic_state == IEEE80211_S_RUN && com.ns_nstate == IEEE80211_S_RUN &&
+        (com.sc_flags & IWX_FLAG_BINDING_ACTIVE) &&
+        (com.sc_flags & IWX_FLAG_MAC_ACTIVE) && ic.ic_bss != nullptr;
+    auto *infra = infraValid ? reinterpret_cast<iwx_node *>(ic.ic_bss) : nullptr;
+    const auto *infraChanPtr = (infra && infra->in_phyctxt) ? infra->in_phyctxt->channel : nullptr;
+    constexpr size_t chanCount = sizeof(ic.ic_channels) / sizeof(ic.ic_channels[0]);
+    const uint16_t infraChan = (infraChanPtr && infraChanPtr >= ic.ic_channels &&
+        infraChanPtr < ic.ic_channels + chanCount) ?
+        uint16_t(infraChanPtr - ic.ic_channels) : 0;
+    const uint64_t now = awdlRadioNow();
+    const bool heavyNow = awdlRadio.heavyReceiveActive(now) || awdlRadio.heavyTransmitActive(now);
+    if (heavyNow) awdlInfraPS.lastHeavyAWDLUS = now;
+    const bool heavyHeld = awdlInfraPS.active && awdlInfraPS.lastHeavyAWDLUS &&
+        now >= awdlInfraPS.lastHeavyAWDLUS &&
+        now - awdlInfraPS.lastHeavyAWDLUS < HeavyHoldUS;
+    if (infraChan && awdlRadio.channel && awdlRadio.channel == infraChan) {
+        if (!awdlInfraPS.sameChannelSinceUS) awdlInfraPS.sameChannelSinceUS = now;
+    } else {
+        awdlInfraPS.sameChannelSinceUS = 0;
+    }
+    const bool onDifferentChannel = infraChan && awdlRadio.channel && awdlRadio.channel != infraChan;
+    const bool sustainedSameChannel = awdlInfraPS.sameChannelSinceUS &&
+        now >= awdlInfraPS.sameChannelSinceUS &&
+        now - awdlInfraPS.sameChannelSinceUS >= SameChannelExitUS;
+    const bool channelAllowsPS = awdlInfraPS.active ? !sustainedSameChannel : onDifferentChannel;
+    const bool epochEnabled = !awdlInfraPS.disabledEpoch || awdlInfraPS.disabledEpoch != dmaEpoch;
+    const bool wantPS = !forceDisable && epochEnabled && infraValid && awdlRadio.listener &&
+        awdlRadio.ready && awdlRadio.binding && !awdlRadio.idleUnbound &&
+        !awdlRadio.stopPending && !awdlRadio.fault && !awdlRadio.infraRealtimeActive &&
+        !infraTrafficBusy(now) && channelAllowsPS && (heavyNow || heavyHeld);
+    if (wantPS == awdlInfraPS.active) return 0;
+    if (!infraValid) {
+        awdlInfraPS.active = false;
+        return 0;
+    }
+    const uint64_t epoch = dmaEpoch;
+    if (wantPS) {
+        int error = iwx_power_update_device(&com);
+        if (epoch != dmaEpoch) return ENXIO;
+        if (error) {
+            ++awdlInfraPS.errors;
+            awdlInfraPS.disabledEpoch = epoch;
+            return error;
+        }
+        struct iwx_mac_power_cmd cmd = {};
+        iwx_power_build_cmd(&com, infra, &cmd);
+        cmd.flags |= htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
+        cmd.rx_data_timeout = htole32(IdlePSTimeoutUS);
+        cmd.tx_data_timeout = htole32(IdlePSTimeoutUS);
+        error = iwx_send_cmd_pdu(&com, IWX_MAC_PM_POWER_TABLE, 0, sizeof(cmd), &cmd);
+        if (epoch != dmaEpoch) return ENXIO;
+        if (error) {
+            ++awdlInfraPS.errors;
+            awdlInfraPS.disabledEpoch = epoch;
+            if (awdlRadio.awake) {
+                iwx_device_power_cmd awakeCmd = {};
+                const int restoreErr = iwx_send_cmd_pdu(&com, IWX_POWER_TABLE_CMD, 0,
+                    sizeof(awakeCmd), &awakeCmd);
+                if (epoch != dmaEpoch) return ENXIO;
+                (void)restoreErr;
+            }
+            return error;
+        }
+        (void)iwx_update_beacon_abort(&com, infra, 1);
+        if (epoch != dmaEpoch) return ENXIO;
+        awdlInfraPS.active = true;
+        ++awdlInfraPS.transitions;
+        return 0;
+    }
+    int error = iwx_power_mac_update_mode(&com, infra);
+    if (epoch != dmaEpoch) return ENXIO;
+    if (error) ++awdlInfraPS.errors;
+    awdlInfraPS.active = false;
+    ++awdlInfraPS.transitions;
+    if (!skipDevicePower && awdlRadio.awake) {
+        iwx_device_power_cmd awakeCmd = {};
+        const int powerErr = iwx_send_cmd_pdu(&com, IWX_POWER_TABLE_CMD, 0,
+            sizeof(awakeCmd), &awakeCmd);
+        if (epoch != dmaEpoch) return ENXIO;
+        if (powerErr) {
+            ++awdlInfraPS.errors;
+            if (!error) error = powerErr;
+        }
+    }
+    return error;
+}
+#endif
 #endif

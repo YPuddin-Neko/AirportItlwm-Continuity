@@ -159,6 +159,7 @@ public:
     IOReturn setAWDL_CONFIG(apple80211_awdl_config_request*) override;
     IOReturn setAWDL_RTG_PEER_STATS_CONFIG(apple80211_rtg_peer_stats_cfg*) override;
 private:
+    friend struct AirportAWDL::Detail::InterfaceAccess;
     enum class Request {
         getSSID,
         getCHANNEL,
@@ -264,6 +265,7 @@ private:
     bool deliverLLWOrMirror(const AirportAWDL::DataView &, mbuf_t, size_t);
     void recordNativeDataActivity(bool transmit, uint32_t ethernetBytes);
     void notifyNativeDataPeer(const AirportAWDL::DataView &);
+    uint64_t nativePeerNotifyNowUS() const;
     static void receiveAction(void *, const uint8_t *, size_t, uint16_t, int16_t, uint64_t);
     static void receiveBlockAck(void *, const AirportAWDL::BlockAckRequest &);
     static void receiveBlockAckEnd(void *, const AirportAWDL::BlockAckRequest &);
@@ -311,6 +313,13 @@ private:
     uint64_t rxDelivered, rxDropped, txDropped;
     uint64_t actionDelivered, actionDropped;
     uint64_t nativeDataPeerNotifications, nativeDataPeerLockMisses;
+    struct NativePeerNotifyStamp {
+        uint8_t address[6];
+        uint64_t lastUS;
+    } nativePeerNotifyCache[8];
+    uint8_t heavyTxBurstPeer[6];
+    uint64_t heavyTxBurstStartUS;
+    unsigned heavyTxBurstCount;
     AirportAWDL::ServiceMergeCache serviceMerge;
     bool serviceMergeEnabled;
     int32_t reportedLinkQuality;
