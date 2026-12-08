@@ -1182,9 +1182,14 @@ struct CountryDeduplicator {
 };
 
 struct AWDLCountrySyncTracker {
+    static constexpr uint64_t FallbackResyncCooldownUS = 5000000ULL;
+    static constexpr uint8_t FallbackResyncMaxAttempts = 5U;
+
     uint64_t enableEpoch;
     uint64_t notifiedEpoch;
     uint64_t fallbackResyncEpoch;
+    uint64_t fallbackResyncLastUS;
+    uint8_t fallbackResyncAttempts;
     char notifiedCountry[3];
     char fallbackResyncCountry[3];
 
@@ -1192,17 +1197,23 @@ struct AWDLCountrySyncTracker {
         enableEpoch = 0;
         notifiedEpoch = 0;
         fallbackResyncEpoch = 0;
+        fallbackResyncLastUS = 0;
+        fallbackResyncAttempts = 0;
         memset(notifiedCountry, 0, sizeof(notifiedCountry));
         memset(fallbackResyncCountry, 0, sizeof(fallbackResyncCountry));
     }
 
     void noteDriverReset() {
+        fallbackResyncLastUS = 0;
+        fallbackResyncAttempts = 0;
         memset(notifiedCountry, 0, sizeof(notifiedCountry));
         memset(fallbackResyncCountry, 0, sizeof(fallbackResyncCountry));
     }
 
     void noteEnableTransition() {
         ++enableEpoch;
+        fallbackResyncLastUS = 0;
+        fallbackResyncAttempts = 0;
     }
 
     void noteNotified(const char *cc, bool awdlReady) {
@@ -1240,12 +1251,16 @@ struct AWDLCountrySyncTracker {
     }
 
     bool shouldResyncOnSchedule(const char *cc, const uint8_t channels[16],
-                                bool ch149Allowed, bool awdlReady) {
+                                bool ch149Allowed, bool awdlReady,
+                                uint64_t nowUS = 0) {
         if (!awdlReady || CountryDeduplicator::isWorldCode(cc))
             return false;
         if (channels) {
             for (unsigned i = 0; i < 16; ++i) {
                 if (channels[i] == 149) {
+                    fallbackResyncLastUS = 0;
+                    fallbackResyncAttempts = 0;
+                    memset(fallbackResyncCountry, 0, sizeof(fallbackResyncCountry));
                     noteNotified(cc, true);
                     return false;
                 }
@@ -1253,13 +1268,25 @@ struct AWDLCountrySyncTracker {
         }
         if (!isWorldFallback44OnlySchedule(channels, ch149Allowed))
             return false;
-        if (fallbackResyncEpoch == enableEpoch &&
-            fallbackResyncCountry[0] == cc[0] && fallbackResyncCountry[1] == cc[1])
-            return false;
-        fallbackResyncCountry[0] = cc[0];
-        fallbackResyncCountry[1] = cc[1];
-        fallbackResyncCountry[2] = '\0';
-        fallbackResyncEpoch = enableEpoch;
+        const bool sameAttemptSeries =
+            fallbackResyncEpoch == enableEpoch &&
+            fallbackResyncCountry[0] == cc[0] &&
+            fallbackResyncCountry[1] == cc[1];
+        if (sameAttemptSeries) {
+            if (fallbackResyncAttempts >= FallbackResyncMaxAttempts)
+                return false;
+            if (nowUS == 0 || nowUS < fallbackResyncLastUS ||
+                (nowUS - fallbackResyncLastUS) < FallbackResyncCooldownUS)
+                return false;
+        } else {
+            fallbackResyncCountry[0] = cc[0];
+            fallbackResyncCountry[1] = cc[1];
+            fallbackResyncCountry[2] = '\0';
+            fallbackResyncEpoch = enableEpoch;
+            fallbackResyncAttempts = 0;
+        }
+        ++fallbackResyncAttempts;
+        fallbackResyncLastUS = nowUS;
         return true;
     }
 };
@@ -1269,18 +1296,40 @@ struct Tag0 {};
 struct Tag1 : Tag0 {};
 struct Tag2 : Tag1 {};
 
-template <typename T>
-inline auto requestCountryResyncImpl(T *self, Tag2)
-    -> decltype(self->deferWCLCountryUpdate(false, true), void()) {
-    self->deferWCLCountryUpdate(false, true);
-}
-template <typename T>
-inline auto requestCountryResyncImpl(T *self, Tag1)
-    -> decltype(self->deferWCLCountryUpdate(), void()) {
-    self->deferWCLCountryUpdate();
-}
-template <typename T>
-inline void requestCountryResyncImpl(T *, Tag0) {}
+struct SkywalkAccess {
+    template <typename T>
+    static auto requestCountryResync(T *self, Tag2)
+        -> decltype(self->deferWCLCountryUpdate(false, true), void()) {
+        self->deferWCLCountryUpdate(false, true);
+    }
+    template <typename T>
+    static auto requestCountryResync(T *self, Tag1)
+        -> decltype(self->deferWCLCountryUpdate(), void()) {
+        self->deferWCLCountryUpdate();
+    }
+    template <typename T>
+    static void requestCountryResync(T *, Tag0) {}
+
+    template <typename T>
+    static auto scheduleCountryFallback(T *self, uint64_t generation, Tag1)
+        -> decltype(self->deferWCLCountryFallback(generation), void()) {
+        self->deferWCLCountryFallback(generation);
+    }
+    template <typename T>
+    static void scheduleCountryFallback(T *, uint64_t, Tag0) {}
+};
+
+struct AWDLAccess {
+    template <typename T>
+    static auto countrySyncNowUS(const T &awdl, Tag1)
+        -> decltype(awdl.countrySyncNowUS()) {
+        return awdl.countrySyncNowUS();
+    }
+    template <typename T>
+    static uint64_t countrySyncNowUS(const T &, Tag0) {
+        return 0;
+    }
+};
 
 template <typename T>
 inline auto noteAWDLCountryDeliveredImpl(T *awdl, const char *cc, Tag1)
@@ -1321,7 +1370,18 @@ inline bool isDirectAWDLResyncImpl(const U *, Tag0) {
 template <typename T>
 inline void requestCountryResyncOn(T *self) {
     if (self)
-        Detail::requestCountryResyncImpl(self, Detail::Tag2{});
+        Detail::SkywalkAccess::requestCountryResync(self, Detail::Tag2{});
+}
+
+template <typename T>
+inline void scheduleCountryFallbackOn(T *self, uint64_t generation) {
+    if (self && generation)
+        Detail::SkywalkAccess::scheduleCountryFallback(self, generation, Detail::Tag1{});
+}
+
+template <typename T>
+inline uint64_t countrySyncNowUSOf(const T &awdl) {
+    return Detail::AWDLAccess::countrySyncNowUS(awdl, Detail::Tag1{});
 }
 
 template <typename T>

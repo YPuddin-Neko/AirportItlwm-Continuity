@@ -9911,6 +9911,64 @@ iwx_mcc_update(struct iwx_softc *sc, struct iwx_mcc_chub_notif *notif)
     if (!regulatory.running) iwx_add_task(sc, systq, &sc->mcc_task);
 }
 
+bool ItlIwx::
+requestHostRegulatoryCountry(const char *alpha2)
+{
+    if (!alpha2 ||
+        alpha2[0] < 'A' || alpha2[0] > 'Z' ||
+        alpha2[1] < 'A' || alpha2[1] > 'Z' ||
+        alpha2[0] == 'X' ||
+        (alpha2[0] == 'Z' && alpha2[1] == 'Z'))
+        return false;
+    IOWorkLoop *wl = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!wl || !gate)
+        return false;
+    if (!wl->inGate()) {
+        struct Request { const char *alpha2; bool queued; } request = {alpha2, false};
+        gate->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                auto *r = static_cast<Request *>(arg1);
+                r->queued = static_cast<ItlIwx *>(arg0)->requestHostRegulatoryCountry(r->alpha2);
+                return kIOReturnSuccess;
+            }, this, &request);
+        return request.queued;
+    }
+    auto *sc = &com;
+    if (!sc->sc_nvm.lar_enabled || (sc->sc_flags & IWX_FLAG_SHUTDOWN) || !regulatory.valid)
+        return false;
+    const bool currentWorld = regulatory.mappedMCC == 0 ||
+        regulatory.mappedMCC == 0x3030 || regulatory.mappedMCC == 0x5a5a;
+    if (!currentWorld)
+        return false;
+    const uint16_t mcc = uint16_t((uint16_t(uint8_t(alpha2[0])) << 8) | uint8_t(alpha2[1]));
+    if (regulatory.hostAttemptedEpoch == regulatory.epoch &&
+        regulatory.hostAttemptedMCC == mcc)
+        return false;
+    if (regulatory.pending &&
+        regulatory.requestedSource != IWX_MCC_SOURCE_MCC_API &&
+        regulatory.requestedSource != IWX_MCC_SOURCE_OLD_FW)
+        return false;
+    const uint8_t source =
+        (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_WIFI_MCC_UPDATE) ||
+         isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_LAR_MULTI_MCC))
+        ? IWX_MCC_SOURCE_MCC_API
+        : IWX_MCC_SOURCE_OLD_FW;
+    regulatory.hostAttemptedMCC = mcc;
+    regulatory.hostAttemptedEpoch = regulatory.epoch;
+    if (regulatory.pending &&
+        regulatory.requestedMCC == mcc &&
+        regulatory.requestedSource == source)
+        return false;
+    regulatory.requestedMCC = mcc;
+    regulatory.requestedSource = source;
+    regulatory.pending = true;
+    ++regulatory.serial;
+    if (!regulatory.running)
+        iwx_add_task(sc, systq, &sc->mcc_task);
+    return true;
+}
+
 void ItlIwx::
 iwx_preserve_regulatory()
 {

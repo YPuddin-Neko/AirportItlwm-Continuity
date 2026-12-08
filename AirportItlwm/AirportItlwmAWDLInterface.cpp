@@ -873,7 +873,8 @@ void AirportItlwmAWDLInterface::maybeResyncAWDLCountry(bool worldFallbackSchedul
         return;
     const bool ch149Allowed = radio->awdlChannelAllowed(149);
     if (worldFallbackSchedule) {
-        if (countrySync.shouldResyncOnSchedule(cc, sync.channels, ch149Allowed, true))
+        const uint64_t nowUS = AirportWCL::countrySyncNowUSOf(*this);
+        if (countrySync.shouldResyncOnSchedule(cc, sync.channels, ch149Allowed, true, nowUS))
             netIf->requestAWDLCountryResync();
         return;
     }
@@ -1660,6 +1661,11 @@ bool AirportItlwmAWDLInterface::deliverLLWOrMirror(const DataView &frame, mbuf_t
 }
 
 uint64_t AirportItlwmAWDLInterface::nativePeerNotifyNowUS() const
+{
+    return awdlNow();
+}
+
+uint64_t AirportItlwmAWDLInterface::countrySyncNowUS() const
 {
     return awdlNow();
 }

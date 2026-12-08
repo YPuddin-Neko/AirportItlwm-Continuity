@@ -461,6 +461,7 @@ public:
 #endif
 #ifdef AIRPORT_WCL
 private:
+    friend struct AirportWCL::Detail::SkywalkAccess;
     static IOReturn wclCommand(OSObject *, void *, void *, void *, void *);
     struct CountryUpdate;
     static void wclCountryUpdateThread(void *, void *);
@@ -468,6 +469,7 @@ private:
     static IOReturn stopWCLGated(OSObject *, void *, void *, void *, void *);
     static IOReturn updateWCLLinkQualityGated(OSObject *, void *, void *, void *, void *);
     void deferWCLCountryUpdate(bool = false, bool = false);
+    void deferWCLCountryFallback(uint64_t generation);
     void updateWCLLinkQuality(bool = false);
     static void wclJoinTimeout(OSObject *, IOTimerEventSource *);
     IOReturn beginWCLScan(apple80211ScanRequest *);

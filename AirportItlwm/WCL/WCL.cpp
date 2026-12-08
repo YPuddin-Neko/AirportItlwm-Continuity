@@ -82,6 +82,36 @@ void AirportItlwmSkywalkInterface::deferWCLCountryUpdate(bool channelComplete, b
     thread_call_enter(update->call);
 }
 
+void AirportItlwmSkywalkInterface::deferWCLCountryFallback(uint64_t generation)
+{
+    auto queue = instance->getWorkQueue();
+    if (wclStopping || !_fCommandGate || !queue || !generation)
+        return;
+    auto update = static_cast<CountryUpdate *>(IOMalloc(sizeof(CountryUpdate)));
+    if (!update)
+        return;
+    update->call = thread_call_allocate(wclCountryUpdateThread, update);
+    if (!update->call) {
+        IOFree(update, sizeof(*update));
+        return;
+    }
+    update->interface = this;
+    update->controller = instance;
+    update->gate = _fCommandGate;
+    update->queue = queue;
+    update->generation = generation;
+    update->readSerial = wclChannelReadSerial;
+    update->channelComplete = true;
+    update->directAWDLResync = false;
+    retain();
+    instance->retain();
+    update->gate->retain();
+    queue->retain();
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(update->call, deadline);
+}
+
 void AirportItlwmSkywalkInterface::wclCountryUpdateThread(void *arg, void *)
 {
     auto update = static_cast<CountryUpdate *>(arg);
@@ -110,37 +140,42 @@ IOReturn AirportItlwmSkywalkInterface::wclCountryUpdateGated(
         auto &dedup = AirportWCL::countryDeduplicatorFor(update->interface);
 #if __IO80211_TARGET == __MAC_15_2
         apple80211_country_code_data preCountry = {};
-        const bool alreadyServed = AirportWCL::isDirectAWDLResync(update) &&
+        const bool haveNonWorldCountry =
             update->controller->getCOUNTRY_CODE(
                 static_cast<OSObject *>(update->interface), &preCountry) == kIOReturnSuccess &&
-            dedup.hasServedCountry(reinterpret_cast<const char *>(preCountry.cc));
+            !AirportWCL::CountryDeduplicator::isWorldCode(
+                reinterpret_cast<const char *>(preCountry.cc));
+        const bool directResync =
+            AirportWCL::isDirectAWDLResync(update) && haveNonWorldCountry;
 #endif
         dedup.noteWCLPosted();
         update->interface->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, nullptr, 0, true);
 #if __IO80211_TARGET == __MAC_15_2
-        if (alreadyServed &&
-            !update->interface->wclStopping &&
+        if (!update->interface->wclStopping &&
             update->generation == update->interface->wclCountryGeneration &&
-            update->interface->wclCountryReloadPending == update->generation &&
-            update->readSerial == update->interface->wclChannelReadSerial) {
-            update->interface->wclCountryReloadPending = 0;
-            auto awdl = update->controller->awdlInterface;
-            if (awdl) {
-                awdl->retain();
-                awdl->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, nullptr, 0, false);
-                if (!update->interface->wclStopping &&
-                    update->generation == update->interface->wclCountryGeneration &&
-                    update->controller->awdlInterface == awdl) {
-                    awdl->postMessage(AirportWCL::ChannelSpecQueryCompleted, nullptr, 0, false);
-                    AirportWCL::noteAWDLCountryDeliveredOn(
-                        awdl, reinterpret_cast<const char *>(preCountry.cc));
+            update->interface->wclCountryReloadPending == update->generation) {
+            if (directResync) {
+                update->interface->wclCountryReloadPending = 0;
+                auto awdl = update->controller->awdlInterface;
+                if (awdl) {
+                    awdl->retain();
+                    awdl->postMessage(APPLE80211_M_COUNTRY_CODE_CHANGED, nullptr, 0, false);
+                    if (!update->interface->wclStopping &&
+                        update->generation == update->interface->wclCountryGeneration &&
+                        update->controller->awdlInterface == awdl) {
+                        awdl->postMessage(AirportWCL::ChannelSpecQueryCompleted, nullptr, 0, false);
+                        AirportWCL::noteAWDLCountryDeliveredOn(
+                            awdl, reinterpret_cast<const char *>(preCountry.cc));
+                    }
+                    awdl->release();
                 }
-                awdl->release();
+            } else if (haveNonWorldCountry) {
+                // Arm a delayed fallback in case WCL updates via IOC 51 without re-reading IOC 449.
+                AirportWCL::scheduleCountryFallbackOn(update->interface, update->generation);
             }
         }
 #endif
-    } else if (update->generation == update->interface->wclCountryReloadPending &&
-               update->readSerial == update->interface->wclChannelReadSerial) {
+    } else if (update->generation == update->interface->wclCountryReloadPending) {
         // WCL commits its channel cache after IOC449 returns. This deferred
         // gated completion runs after that commit, then lets AWDL rebuild its plan.
         update->interface->wclCountryReloadPending = 0;

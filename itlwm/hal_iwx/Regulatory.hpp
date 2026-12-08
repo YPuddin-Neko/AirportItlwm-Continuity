@@ -49,8 +49,9 @@ struct IwxRegulatoryProfile {
 
 struct IwxRegulatoryState {
     uint64_t epoch = 0, serial = 0, refreshes = 0, notifications = 0;
+    uint64_t hostAttemptedEpoch = 0;
     bool pending = false, running = false, valid = false;
-    uint16_t requestedMCC = 0, mappedMCC = 0;
+    uint16_t requestedMCC = 0, mappedMCC = 0, hostAttemptedMCC = 0;
     uint8_t requestedSource = 0, mappedSource = 0, responseVersion = 0;
     uint32_t status = UINT32_MAX, capabilities = 0, rawFlags[256] = {};
     int lastError = 0;
@@ -58,6 +59,7 @@ struct IwxRegulatoryState {
         ++epoch; ++serial;
         pending = running = valid = false;
         mappedMCC = 0; mappedSource = 0; lastError = 0;
+        hostAttemptedMCC = 0; hostAttemptedEpoch = 0;
     }
 };
 #endif

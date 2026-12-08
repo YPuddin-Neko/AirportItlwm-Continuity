@@ -160,6 +160,7 @@ public:
     IOReturn setAWDL_RTG_PEER_STATS_CONFIG(apple80211_rtg_peer_stats_cfg*) override;
 private:
     friend struct AirportAWDL::Detail::InterfaceAccess;
+    friend struct AirportWCL::Detail::AWDLAccess;
     enum class Request {
         getSSID,
         getCHANNEL,
@@ -266,6 +267,7 @@ private:
     void recordNativeDataActivity(bool transmit, uint32_t ethernetBytes);
     void notifyNativeDataPeer(const AirportAWDL::DataView &);
     uint64_t nativePeerNotifyNowUS() const;
+    uint64_t countrySyncNowUS() const;
     static void receiveAction(void *, const uint8_t *, size_t, uint16_t, int16_t, uint64_t);
     static void receiveBlockAck(void *, const AirportAWDL::BlockAckRequest &);
     static void receiveBlockAckEnd(void *, const AirportAWDL::BlockAckRequest &);

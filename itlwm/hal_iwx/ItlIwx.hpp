@@ -309,6 +309,7 @@ public:
     virtual UInt32 supportedFeatures() override;
 
     virtual const char *getFirmwareCountryCode() override;
+    bool requestHostRegulatoryCountry(const char *alpha2);
 
     virtual uint32_t getTxQueueSize() override;
     

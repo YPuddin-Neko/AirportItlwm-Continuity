@@ -1229,10 +1229,13 @@ setCOUNTRY_CODE(OSObject *object, struct apple80211_country_code_data *data)
 #ifdef AIRPORT_WCL
     if (!data)
         return kIOReturnBadArgument;
-    if (data->cc[0] != 'x' && data->cc[0] != 'X' &&
-        memcmp(geo_location_cc, data->cc, sizeof(geo_location_cc)) != 0) {
-        memcpy(geo_location_cc, data->cc, sizeof(geo_location_cc));
-        if (fNetIf)
+    if (data->cc[0] != 'x' && data->cc[0] != 'X') {
+        const bool geoChanged = memcmp(geo_location_cc, data->cc, sizeof(geo_location_cc)) != 0;
+        if (geoChanged)
+            memcpy(geo_location_cc, data->cc, sizeof(geo_location_cc));
+        if (auto *iwx = OSDynamicCast(ItlIwx, fHalService))
+            iwx->requestHostRegulatoryCountry(reinterpret_cast<const char *>(data->cc));
+        if (geoChanged && fNetIf)
             static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->handleWCLEvent(
                 IEEE80211_EVT_COUNTRY_CODE_UPDATE, nullptr);
     }
